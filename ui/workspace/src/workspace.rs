@@ -12,9 +12,9 @@ use crate::path_prompt::{PathPrompt, PathPromptEvent};
 use crate::regions::{Placement, placement};
 use crate::{
     AnyPanel, AppActions, Arrangement, DividerId, Document, DocumentId, Documents, Framing,
-    Identified, Joinable, Layout, Maximize, Member, Pane, PaneEvent, PathOpener, PendingOpen,
-    Regions, Removal, Role, Shared, Side, Split, SplitSide, WindowsChanged, documents, drag_icon,
-    drop, panel_menu,
+    Identified, Joinable, Layout, Maximize, Member, OpenWork, Pane, PaneEvent, PathOpener,
+    PendingOpen, Regions, Removal, Role, Shared, Side, Split, SplitSide, WindowsChanged, documents,
+    drag_icon, drop, panel_menu,
 };
 use bviz_input::Named;
 use bviz_ui_components::dialog;
@@ -187,6 +187,9 @@ const LABEL_SHARE: f32 = 0.5;
 
 /// What the control dismissing a note says it does.
 const DISMISS_NOTE: &str = "Dismiss";
+
+/// What the control stopping an opening under way says it does.
+const CANCEL_OPENING: &str = "cancel";
 
 /// The heading of the dialog asking whether to open again files that repeat
 /// others.
@@ -599,8 +602,13 @@ struct Note {
 enum Says {
     Text(SharedString),
     /// Files on their way to their views, which no user dismisses: the note
-    /// stands until the opening settles.
-    Opening(Opening),
+    /// stands until the opening settles, or until the user cancels `work`,
+    /// which lets go of the files the window holds as `batch`.
+    Opening {
+        opening: Opening,
+        batch: BatchId,
+        work: OpenWork,
+    },
     Unopened(Unopened),
 }
 
@@ -610,7 +618,7 @@ impl Says {
     fn listing(&self) -> Option<Listing<'_>> {
         match self {
             Self::Text(_) => None,
-            Self::Opening(opening) => Some((opening.heading(), opening.lines())),
+            Self::Opening { opening, .. } => Some((opening.heading(), opening.lines())),
             Self::Unopened(unopened) => Some((unopened.heading(), unopened.lines())),
         }
     }
@@ -931,11 +939,22 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let read = |_: &mut Self, kept, batch, window: &mut Window, cx: &mut Context<Self>| {
-            cx.spawn_in(window, async move |this, cx| {
-                read_and_open(this, kept, batch, cx).await;
-            })
-            .detach();
+        let read = |workspace: &mut Self,
+                    kept: Vec<Identified<bviz_ui_web::File>>,
+                    batch,
+                    window: &mut Window,
+                    cx: &mut Context<Self>| {
+            #[cfg(not(target_feature = "atomics"))]
+            let opening = Opening::reading(
+                (kept.iter()).map(|file| (browser_label(&file.file), file.file.size() as u64)),
+            );
+            #[cfg(target_feature = "atomics")]
+            let opening = Opening::labelled(kept.iter().map(|file| browser_label(&file.file)));
+            let pending = workspace.show_opening(opening, batch, cx);
+            let work = pending.work().clone();
+            work.hold(cx.spawn_in(window, async move |this, cx| {
+                read_and_open(this, kept, pending, cx).await;
+            }));
         };
         self.screen(files, browser_label, read, window, cx);
     }
@@ -945,7 +964,7 @@ impl Workspace {
     #[cfg(target_family = "wasm")]
     fn opening_mut(&mut self, note: u64) -> Option<&mut Opening> {
         (self.notes.iter_mut()).find_map(|told| match &mut told.says {
-            Says::Opening(opening) if told.id == note => Some(opening),
+            Says::Opening { opening, .. } if told.id == note => Some(opening),
             _ => None,
         })
     }
@@ -1223,8 +1242,29 @@ impl Workspace {
         batch: BatchId,
         cx: &mut Context<Self>,
     ) -> PendingOpen {
-        let note = self.add_note(Says::Opening(opening), cx);
-        PendingOpen::new(cx.weak_entity(), note, batch, cx)
+        let work = OpenWork::default();
+        let says = Says::Opening {
+            opening,
+            batch,
+            work: work.clone(),
+        };
+        let note = self.add_note(says, cx);
+        PendingOpen::new(cx.weak_entity(), note, batch, work, cx)
+    }
+
+    /// Stops the opening `note` shows, taking the note down and letting go of
+    /// its files, so that they can be named again.
+    fn cancel_opening(&mut self, note: u64, cx: &mut Context<Self>) {
+        let Some(at) = (self.notes.iter()).position(|told| told.id == note) else {
+            return;
+        };
+        if let Says::Opening { batch, work, .. } = &self.notes[at].says {
+            let (batch, work) = (*batch, work.clone());
+            self.notes.remove(at);
+            self.batches.settle(batch);
+            work.cancel();
+            cx.notify();
+        }
     }
 
     /// Replaces the opening `note` shows with what `settle` leaves of it,
@@ -1242,7 +1282,7 @@ impl Workspace {
         };
         let Note { id, says } = self.notes.remove(at);
         let says = match says {
-            Says::Opening(opening) => settle(opening).map(Says::Unopened),
+            Says::Opening { opening, .. } => settle(opening).map(Says::Unopened),
             says => Some(says),
         };
         if let Some(says) = says {
@@ -1341,7 +1381,7 @@ impl Workspace {
                     .flex_row()
                     .justify_between()
                     .gap_2()
-                    .children(self.dismiss_control(note, cx)),
+                    .child(self.dismiss_control(note, cx)),
             );
         }
         strips
@@ -1377,33 +1417,40 @@ impl Workspace {
                         OPENINGS_TEXT_SIZE.into(),
                         colors,
                     ))
-                    .children(self.dismiss_control(note, cx)),
+                    .child(self.dismiss_control(note, cx)),
             );
         }
         blocks
     }
 
-    /// The control dismissing `note`, which an opening still under way has
-    /// none of.
-    fn dismiss_control(&self, note: &Note, cx: &mut Context<Self>) -> Option<Button> {
-        if let Says::Opening(_) = note.says {
-            return None;
-        }
+    /// The control dismissing `note`, or for an opening still under way, the
+    /// one cancelling it.
+    fn dismiss_control(&self, note: &Note, cx: &mut Context<Self>) -> Button {
         let this = cx.weak_entity();
         let id = note.id;
-        Some(
-            Button::new(
-                ElementId::NamedInteger("workspace-note-dismiss".into(), id),
+        if let Says::Opening { .. } = note.says {
+            return Button::new(
+                ElementId::NamedInteger("workspace-opening-cancel".into(), id),
                 move |_, _, cx| {
-                    this.update(cx, |workspace, cx| workspace.dismiss_note(id, cx))
+                    this.update(cx, |workspace, cx| workspace.cancel_opening(id, cx))
                         .ok();
                 },
             )
             .ghost()
-            .icon("x")
             .compact()
-            .tooltip(DISMISS_NOTE),
+            .label(CANCEL_OPENING);
+        }
+        Button::new(
+            ElementId::NamedInteger("workspace-note-dismiss".into(), id),
+            move |_, _, cx| {
+                this.update(cx, |workspace, cx| workspace.dismiss_note(id, cx))
+                    .ok();
+            },
         )
+        .ghost()
+        .icon("x")
+        .compact()
+        .tooltip(DISMISS_NOTE)
     }
 
     pub fn active_pane(&self) -> Option<&Entity<Pane>> {
@@ -3381,30 +3428,20 @@ fn browser_label(file: &bviz_ui_web::File) -> SharedString {
     crate::document_label(std::path::Path::new(&file.name()))
 }
 
-/// Receives `files`, handed over by the browser and held by the window `this`
-/// frames as `batch`, showing how much of each is read ahead where the build
-/// reads files ahead, and hands them to the app's [`PathOpener`].
+/// Receives `files`, handed over by the browser to the window `this` frames
+/// and shown as being opened by `pending`, showing how much of each is read
+/// ahead where the build reads files ahead, and hands them to the app's
+/// [`PathOpener`].
 #[cfg(target_family = "wasm")]
 async fn read_and_open(
     this: WeakEntity<Workspace>,
     files: Vec<Identified<bviz_ui_web::File>>,
-    batch: BatchId,
+    pending: PendingOpen,
     cx: &mut gpui::AsyncWindowContext,
 ) {
     let (files, identities): (Vec<_>, Vec<_>) = (files.into_iter())
         .map(|Identified { file, identity }| (file, identity))
         .unzip();
-    #[cfg(not(target_feature = "atomics"))]
-    let opening =
-        Opening::reading((files.iter()).map(|file| (browser_label(file), file.size() as u64)));
-    #[cfg(target_feature = "atomics")]
-    let opening = Opening::labelled(files.iter().map(browser_label));
-    let shown = this.update(cx, |workspace, cx| {
-        workspace.show_opening(opening, batch, cx)
-    });
-    let Ok(pending) = shown else {
-        return;
-    };
     #[cfg(target_feature = "atomics")]
     let read = bviz_ui_web::receive_files(files);
     #[cfg(not(target_feature = "atomics"))]

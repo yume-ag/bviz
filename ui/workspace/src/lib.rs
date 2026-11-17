@@ -35,7 +35,7 @@ pub use file_identity::{FileIdentity, Identified};
 pub use gestures::chrome_gestures;
 pub(crate) use group::PanelGroup;
 pub use layout::{AtEdge, DividerId, Layout, Panes, Removal, Side, Split, SplitSide};
-pub use opener::{PathOpener, PendingOpen};
+pub use opener::{OpenWork, PathOpener, PendingOpen};
 pub use opening::Failure;
 pub(crate) use pane::Framing;
 pub use pane::{Pane, PaneEvent};
