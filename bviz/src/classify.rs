@@ -36,8 +36,8 @@ pub(crate) fn classify(files: Vec<Handed>) -> Classified {
     classified
 }
 
-/// Each kind a user can choose to open a file as, and what it is called.
-pub(crate) const KINDS: [(bviz_sniff::Kind, &str); 6] = {
+/// Each kind a user can choose to open a file as.
+pub(crate) const KINDS: [bviz_sniff::Kind; 6] = {
     use bviz_sniff::Kind as Sniffed;
     match Sniffed::Profile {
         Sniffed::Profile
@@ -48,12 +48,12 @@ pub(crate) const KINDS: [(bviz_sniff::Kind, &str); 6] = {
         | Sniffed::Aquery => {}
     }
     [
-        (Sniffed::Profile, "Profile"),
-        (Sniffed::Bep, "Build events"),
-        (Sniffed::ExecLog, "Execution log"),
-        (Sniffed::Query, "Query"),
-        (Sniffed::Cquery, "Cquery"),
-        (Sniffed::Aquery, "Aquery"),
+        Sniffed::Profile,
+        Sniffed::Bep,
+        Sniffed::ExecLog,
+        Sniffed::Query,
+        Sniffed::Cquery,
+        Sniffed::Aquery,
     ]
 };
 

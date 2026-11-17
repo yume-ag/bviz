@@ -309,7 +309,7 @@ fn ask_kinds(
     cx: &mut Context<Workspace>,
 ) {
     let choices = (classify::KINDS.iter())
-        .map(|&(kind, name)| (kind, SharedString::from(name)))
+        .map(|&kind| (kind, SharedString::from(kind.name())))
         .collect();
     let items = (unknown.iter()).map(|named| {
         ChoiceItem::new(named_label(&named.file)).detail(named.file.name().into_owned())

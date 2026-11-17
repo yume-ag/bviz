@@ -34,6 +34,20 @@ pub enum Kind {
     Aquery,
 }
 
+impl Kind {
+    /// What the user reads the kind as.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Profile => "Profile",
+            Self::ExecLog => "Execution log",
+            Self::Bep => "Build events",
+            Self::Query => "Query",
+            Self::Cquery => "Cquery",
+            Self::Aquery => "Aquery",
+        }
+    }
+}
+
 const GZIP_MAGIC: &[u8] = &[0x1f, 0x8b];
 const ZSTD_MAGIC: &[u8] = &[0x28, 0xb5, 0x2f, 0xfd];
 
