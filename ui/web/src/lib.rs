@@ -13,7 +13,7 @@ mod threads;
 
 pub use cede::cede;
 pub use crash::report_crashes;
-pub use fetched::{Cancel, fetch};
+pub use fetched::{Cancel, Fetched, fetch};
 pub use files::{Unread, choose_files, on_files_dropped, receive_files};
 pub use page::{closed, failed, fragment, ready};
 pub use threads::when_threads_start;

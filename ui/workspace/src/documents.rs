@@ -857,6 +857,18 @@ impl<S> Registry<S> {
             .flat_map(|held| &held.read_from)
     }
 
+    /// The documents every file of which was read from `identity` alone.
+    #[cfg(all(target_family = "wasm", target_feature = "atomics"))]
+    pub(crate) fn read_only_from(&self, identity: &FileIdentity) -> Vec<DocumentId> {
+        (self.documents.iter())
+            .filter(|document| {
+                (document.members())
+                    .all(|held| matches!(&held.read_from[..], [only] if only == identity))
+            })
+            .map(|document| document.id)
+            .collect()
+    }
+
     /// Whether the session holds no document.
     pub(crate) fn is_empty(&self) -> bool {
         self.documents.is_empty()

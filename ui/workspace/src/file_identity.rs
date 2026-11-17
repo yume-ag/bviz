@@ -2,6 +2,7 @@
 //! lets bviz tell.
 
 use bviz_input::Named;
+use bviz_links::Fetchable;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -28,6 +29,9 @@ pub enum FileIdentity {
         /// The browser's `File.lastModified`, in milliseconds since the epoch.
         last_modified: u64,
     },
+    /// A document fetched by URL, by the URL it came from: two URLs of one
+    /// document are distinct documents to bviz until a redirect joins them.
+    Url(Fetchable),
 }
 
 impl FileIdentity {

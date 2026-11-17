@@ -1,3 +1,5 @@
+#[cfg(target_family = "wasm")]
+use crate::UrlDocument;
 use crate::carry::{Carrying, Reported, Taken};
 use crate::documents_menu::{self, DocumentsMenu};
 use crate::drop::{PaneGeometry, Preview};
@@ -10,13 +12,19 @@ use crate::panel_menu::{Deed, Standing};
 #[cfg(not(target_family = "wasm"))]
 use crate::path_prompt::{PathPrompt, PathPromptEvent};
 use crate::regions::{Placement, placement};
+#[cfg(target_family = "wasm")]
+use crate::url_documents::{FetchLimit, Oversize, fetch_failure, raised_limit};
 use crate::{
-    AnyPanel, AppActions, Arrangement, DividerId, Document, DocumentId, Documents, Framing,
+    AnyPanel, AppActions, Arrangement, DividerId, Document, DocumentId, Documents, Framing, Handed,
     Identified, Joinable, Layout, Maximize, Member, OpenWork, Pane, PaneEvent, PathOpener,
     PendingOpen, Regions, Removal, Role, Shared, Side, Split, SplitSide, WindowsChanged, documents,
     drag_icon, drop, panel_menu,
 };
 use bviz_input::Named;
+#[cfg(target_family = "wasm")]
+use bviz_links::Fetchable;
+#[cfg(target_family = "wasm")]
+use bviz_links::fetch::{FetchError, Request};
 use bviz_ui_components::dialog;
 use bviz_ui_components::gesture::Pointer;
 use bviz_ui_components::{
@@ -610,6 +618,11 @@ enum Says {
         work: OpenWork,
     },
     Unopened(Unopened),
+    /// Documents fetched by URL that hold more than bviz fetches of them,
+    /// with the control fetching them again within a raised limit: the one
+    /// note that tells of each.
+    #[cfg(target_family = "wasm")]
+    Oversize(Oversize),
 }
 
 impl Says {
@@ -618,7 +631,16 @@ impl Says {
     fn listing(&self) -> Option<Listing<'_>> {
         match self {
             Self::Text(_) => None,
-            Self::Opening { opening, .. } => Some((opening.heading(), opening.lines())),
+            #[cfg(target_family = "wasm")]
+            Self::Oversize(oversize) => Some((
+                oversize.heading(),
+                (oversize.lines())
+                    .map(|(label, reason)| (label, Shown::Error(reason)))
+                    .collect(),
+            )),
+            Self::Opening { opening, .. } => {
+                (opening.heading()).map(|heading| (heading, opening.lines()))
+            }
             Self::Unopened(unopened) => Some((unopened.heading(), unopened.lines())),
         }
     }
@@ -959,6 +981,325 @@ impl Workspace {
         self.screen(files, browser_label, read, window, cx);
     }
 
+    /// Fetches `documents` and opens them into this window as files named to
+    /// it are, each, until its response tells the URL it came from, held as
+    /// the URL it is fetched from.
+    #[cfg(target_family = "wasm")]
+    pub fn open_url_documents(
+        &mut self,
+        documents: Vec<UrlDocument>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let documents = (documents.into_iter())
+            .map(|document| Identified {
+                identity: Some(FileIdentity::Url(document.url.clone())),
+                file: document,
+            })
+            .collect();
+        let label = |document: &UrlDocument| SharedString::from(document.name.clone());
+        self.screen(documents, label, Self::fetch_batch, window, cx);
+    }
+
+    /// Fetches `documents`, the batch the window holds as `batch`, showing how
+    /// much of each is fetched where the build reads them whole, and hands
+    /// them to the app's [`PathOpener`] once every fetch has ended.
+    #[cfg(target_family = "wasm")]
+    fn fetch_batch(
+        &mut self,
+        documents: Vec<Identified<UrlDocument>>,
+        batch: BatchId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let documents: Vec<UrlDocument> = documents.into_iter().map(|held| held.file).collect();
+        let fetching =
+            (documents.iter()).map(|document| (document.name.clone().into(), document.url.clone()));
+        let pending = self.show_opening(Opening::fetching(fetching), batch, cx);
+        let work = pending.work().clone();
+        let limit = cx.try_global::<FetchLimit>().copied().unwrap_or_default();
+        let mut fetches = Vec::with_capacity(documents.len());
+        for (at, document) in documents.iter().enumerate() {
+            let request = Request {
+                url: document.url.clone(),
+                credentials: document.credentials,
+                max_bytes: document.max_bytes_within(&limit),
+            };
+            let started = start_fetch(request, pending.note, at, cx);
+            fetches.push(started.map(|(cancel, fetched)| {
+                work.on_cancel(move || cancel.cancel());
+                cx.spawn(async move |_, _| fetched.await)
+            }));
+        }
+        work.hold(cx.spawn_in(window, async move |this, cx| {
+            let mut fetched = Vec::with_capacity(fetches.len());
+            for fetch in fetches {
+                fetched.push(match fetch {
+                    Ok(fetching) => fetching.await,
+                    Err(error) => Err(error),
+                });
+            }
+            this.update_in(cx, |workspace, window, cx| {
+                workspace.open_fetched(pending, documents, fetched, window, cx)
+            })
+            .ok();
+        }));
+    }
+
+    /// Hands what `fetched` holds of each of `documents` to the app's
+    /// [`PathOpener`] to open as `pending`, once the user has chosen whether
+    /// to open again each that came from a URL repeating a file open or being
+    /// opened.
+    #[cfg(target_family = "wasm")]
+    fn open_fetched(
+        &mut self,
+        pending: PendingOpen,
+        documents: Vec<UrlDocument>,
+        fetched: Vec<Result<bviz_ui_web::Fetched, FetchError>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let fetched: Vec<Fetch> = (documents.into_iter().zip(fetched))
+            .map(|(document, fetched)| Fetch::of(document, fetched))
+            .collect();
+        let redirected: Vec<Identified<()>> = (fetched.iter())
+            .map(|fetch| Identified {
+                file: (),
+                identity: fetch.redirected_to(),
+            })
+            .collect();
+        let repeats = self.repeats(&redirected, cx);
+        if repeats.iter().all(Option::is_none) {
+            self.hand_fetched(pending, fetched, window, cx);
+            return;
+        }
+        let items = (fetched.iter().zip(&repeats)).filter_map(|(fetch, repeat)| {
+            let label = fetch.label()?;
+            repeat.map(|repeat| ChoiceItem::new(label).detail(repeat.reads()))
+        });
+        let choices = vec![(AnotherCopy, OPEN_ANOTHER_COPY.into())];
+        let dialog =
+            cx.new(|cx| ChoiceDialog::new(REPEATS_TITLE, REPEATS, OPEN, choices, items, cx));
+        // Taken by the dialog's one answer, as `ask` calls back a `Fn`.
+        let waiting = Cell::new(Some((pending, fetched)));
+        self.ask(
+            dialog,
+            move |workspace, event: &ChoiceDialogEvent<AnotherCopy>, window, cx| {
+                let Some((pending, mut fetched)) = waiting.take() else {
+                    return;
+                };
+                if pending.work().is_cancelled() {
+                    return;
+                }
+                let ChoiceDialogEvent::Chosen(chosen) = event else {
+                    workspace.cancel_opening(pending.note, cx);
+                    return;
+                };
+                let mut again = chosen.iter().map(Option::is_some);
+                for (fetch, repeat) in fetched.iter_mut().zip(&repeats) {
+                    if repeat.is_some() && again.next() != Some(true) {
+                        fetch.skip();
+                    }
+                }
+                workspace.hand_fetched(pending, fetched, window, cx);
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Hands the documents of `fetched` to the app's [`PathOpener`] to open
+    /// as `pending`, holding each by the URL it came from, and offers to fetch
+    /// again those too large to fetch.
+    #[cfg(target_family = "wasm")]
+    fn hand_fetched(
+        &mut self,
+        pending: PendingOpen,
+        fetched: Vec<Fetch>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut held = Vec::with_capacity(fetched.len());
+        let mut too_large = Vec::new();
+        let mut withdrawn = Vec::new();
+        let mut read = Vec::with_capacity(fetched.len());
+        for fetch in fetched {
+            read.push(match fetch {
+                Fetch::Fetched {
+                    document,
+                    file,
+                    url,
+                } => {
+                    let identity = FileIdentity::Url(url);
+                    held.push(identity.clone());
+                    #[cfg(target_feature = "atomics")]
+                    let file = self.watch_size(file, &document, identity.clone(), window, cx);
+                    let file = Identified {
+                        file,
+                        identity: Some(identity),
+                    };
+                    Ok((file, document.kind))
+                }
+                Fetch::Failed(why) => Err(why),
+                Fetch::TooLarge {
+                    document,
+                    declared,
+                    max,
+                } => {
+                    withdrawn.push(document.url.clone());
+                    too_large.push((document, declared, max));
+                    Err(WITHDRAWN)
+                }
+                Fetch::Skipped(url) => {
+                    withdrawn.push(url);
+                    Err(WITHDRAWN)
+                }
+            });
+        }
+        if let Some(opening) = self.opening_mut(pending.note) {
+            for url in &withdrawn {
+                opening.withdraw(url);
+            }
+        }
+        self.batches.keep(pending.batch, held);
+        self.open_read(pending, read, window, cx);
+        if let Some(oversize) = Oversize::of(too_large) {
+            self.add_oversize(oversize, cx);
+        }
+    }
+
+    /// Adds `oversize` as the one note telling of each of its documents.
+    #[cfg(target_family = "wasm")]
+    fn add_oversize(&mut self, oversize: Oversize, cx: &mut Context<Self>) {
+        let urls: Vec<Fetchable> = oversize.urls().cloned().collect();
+        self.withdraw_from_notes(&urls, cx);
+        self.add_note(Says::Oversize(oversize), cx);
+    }
+
+    /// Takes the documents fetched from `urls` off every note, and a note
+    /// left with none down.
+    #[cfg(target_family = "wasm")]
+    fn withdraw_from_notes(&mut self, urls: &[Fetchable], cx: &mut Context<Self>) {
+        let notes = std::mem::take(&mut self.notes);
+        self.notes = (notes.into_iter())
+            .filter_map(|Note { id, says }| {
+                let says = match says {
+                    Says::Opening {
+                        mut opening,
+                        batch,
+                        work,
+                    } => {
+                        urls.iter().for_each(|url| opening.withdraw(url));
+                        Some(Says::Opening {
+                            opening,
+                            batch,
+                            work,
+                        })
+                    }
+                    Says::Unopened(unopened) => (urls.iter())
+                        .try_fold(unopened, |unopened, url| unopened.withdraw(url))
+                        .map(Says::Unopened),
+                    Says::Oversize(oversize) => (urls.iter())
+                        .try_fold(oversize, |oversize, url| oversize.withdraw(url))
+                        .map(Says::Oversize),
+                    says @ Says::Text(_) => Some(says),
+                };
+                says.map(|says| Note { id, says })
+            })
+            .collect();
+        cx.notify();
+    }
+
+    /// `file`, fetched for `document` and held as `read_from`, read through a
+    /// reader that offers to fetch the document again where the read finds
+    /// it too large to fetch.
+    #[cfg(all(target_family = "wasm", target_feature = "atomics"))]
+    fn watch_size(
+        &self,
+        file: Named,
+        document: &UrlDocument,
+        read_from: FileIdentity,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Named {
+        use crate::url_documents::watched::{Ended, watch};
+        let Named::Stream { name, reader, size } = file else {
+            return file;
+        };
+        let (reader, ending) = watch(reader);
+        let document = document.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ended::TooLarge { max } = ending.await {
+                (this.update_in(cx, |workspace, window, cx| {
+                    workspace.read_too_large(document, &read_from, max, window, cx)
+                }))
+                .ok();
+            }
+        })
+        .detach();
+        Named::Stream { name, reader, size }
+    }
+
+    /// Replaces what tells of `document`, read from `read_from` until the
+    /// read found it holds more than `max` bytes, and the documents read from
+    /// it alone, with the offer to fetch it again.
+    #[cfg(all(target_family = "wasm", target_feature = "atomics"))]
+    fn read_too_large(
+        &mut self,
+        document: UrlDocument,
+        read_from: &FileIdentity,
+        max: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if raised_limit(None, max).is_none() {
+            return;
+        }
+        let failed = Documents::global(cx).read(cx).read_only_from(read_from);
+        for failed in failed {
+            self.close_document(failed, window, cx);
+        }
+        if let Some(oversize) = Oversize::of(vec![(document, None, max)]) {
+            self.add_oversize(oversize, cx);
+        }
+    }
+
+    /// The control on the note `note` fetching the documents of `oversize`
+    /// again within the limit it raises the session's to.
+    #[cfg(target_family = "wasm")]
+    fn retry_control(&self, note: u64, oversize: &Oversize, cx: &mut Context<Self>) -> Button {
+        let this = cx.weak_entity();
+        Button::new(
+            ElementId::NamedInteger("workspace-oversize-retry".into(), note),
+            move |_, window, cx| {
+                (this.update(cx, |workspace, cx| {
+                    workspace.retry_oversize(note, window, cx)
+                }))
+                .ok();
+            },
+        )
+        .compact()
+        .label(oversize.retry_label())
+    }
+
+    /// Takes down the note `note` and fetches its documents again, the
+    /// session's limit raised to fetch them.
+    #[cfg(target_family = "wasm")]
+    fn retry_oversize(&mut self, note: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(at) = (self.notes.iter()).position(|told| told.id == note) else {
+            return;
+        };
+        match self.notes.remove(at).says {
+            Says::Oversize(oversize) => {
+                let (documents, raise_to) = oversize.retry();
+                cx.default_global::<FetchLimit>().raise_to(raise_to);
+                self.open_url_documents(documents, window, cx);
+            }
+            says => self.notes.insert(at, Note { id: note, says }),
+        }
+        cx.notify();
+    }
+
     /// The opening of files the browser is reading, which `note` shows while
     /// it stands.
     #[cfg(target_family = "wasm")]
@@ -969,25 +1310,23 @@ impl Workspace {
         })
     }
 
-    /// Hands the files `read` holds, each `read` from the file of its place
-    /// among `identities`, to the app's [`PathOpener`] to open as `pending`,
-    /// which goes on to show why each the browser handed over unread did not
-    /// open.
+    /// Hands the files `read` holds to the app's [`PathOpener`] to open as
+    /// `pending`, which goes on to show why each the browser could not read
+    /// did not open, on the line of its place among `read`.
     #[cfg(target_family = "wasm")]
     fn open_read(
         &mut self,
         pending: PendingOpen,
-        read: Vec<Result<Named, bviz_ui_web::Unread>>,
-        identities: Vec<Option<FileIdentity>>,
+        read: Vec<Result<Handed, SharedString>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let mut files = Vec::with_capacity(read.len());
         let mut unread = Vec::new();
-        for (at, (file, identity)) in read.into_iter().zip(identities).enumerate() {
+        for (at, file) in read.into_iter().enumerate() {
             match file {
-                Ok(file) => files.push(Identified { file, identity }),
-                Err(failed) => unread.push((at, failed.error.to_string().into())),
+                Ok(file) => files.push(file),
+                Err(why) => unread.push((at, why)),
             }
         }
         if let Some(opening) = self.opening_mut(pending.note) {
@@ -1130,6 +1469,7 @@ impl Workspace {
     ) {
         let opening = Opening::of(files.iter().map(|named| &named.file));
         let pending = self.show_opening(opening, batch, cx);
+        let files = files.into_iter().map(|file| (file, None)).collect();
         self.hand_to_opener(files, pending, window, cx);
     }
 
@@ -1209,7 +1549,7 @@ impl Workspace {
     /// settles at once where there are none to open.
     fn hand_to_opener(
         &mut self,
-        files: Vec<Identified<Named>>,
+        files: Vec<Handed>,
         pending: PendingOpen,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1367,14 +1707,19 @@ impl Workspace {
         let framed = self.frame().is_some();
         let mut strips = Vec::with_capacity(self.notes.len());
         for note in &self.notes {
-            let strip = match &note.says {
-                Says::Text(text) => note_strip(text.clone(), colors).items_center(),
-                _ if !framed => continue,
-                says => note_frame(colors).items_start().children(
-                    says.listing()
-                        .map(|listing| file_list(note.id, listing, NOTE_TEXT_SIZE.into(), colors)),
-                ),
-            };
+            let strip =
+                match &note.says {
+                    Says::Text(text) => note_strip(text.clone(), colors).items_center(),
+                    _ if !framed => continue,
+                    says => {
+                        match says.listing() {
+                            Some(listing) => note_frame(colors).items_start().child(
+                                self.note_listing(note, listing, NOTE_TEXT_SIZE.into(), colors, cx),
+                            ),
+                            None => continue,
+                        }
+                    }
+                };
             strips.push(
                 strip
                     .flex()
@@ -1411,16 +1756,32 @@ impl Workspace {
                     .bg(colors.surface)
                     .text_size(OPENINGS_TEXT_SIZE)
                     .text_color(colors.text_muted)
-                    .child(file_list(
-                        note.id,
-                        listing,
-                        OPENINGS_TEXT_SIZE.into(),
-                        colors,
-                    ))
+                    .child(self.note_listing(note, listing, OPENINGS_TEXT_SIZE.into(), colors, cx))
                     .child(self.dismiss_control(note, cx)),
             );
         }
         blocks
+    }
+
+    /// `listing`, of `note`, with the control fetching again the documents
+    /// of a note of documents too large to fetch.
+    fn note_listing(
+        &self,
+        note: &Note,
+        listing: Listing<'_>,
+        text_size: AbsoluteLength,
+        colors: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let list = file_list(note.id, listing, text_size, colors);
+        #[cfg(target_family = "wasm")]
+        if let Says::Oversize(oversize) = &note.says {
+            let retry = self.retry_control(note.id, oversize, cx);
+            return list.child(div().flex().pt_1().child(retry));
+        }
+        #[cfg(not(target_family = "wasm"))]
+        let _ = cx;
+        list
     }
 
     /// The control dismissing `note`, or for an opening still under way, the
@@ -3406,6 +3767,155 @@ impl Render for Workspace {
     }
 }
 
+/// What a document fetched by URL came to.
+#[cfg(target_family = "wasm")]
+enum Fetch {
+    /// `file`, fetched for `document` from `url`, which a redirect may have
+    /// taken elsewhere than `document`'s own.
+    Fetched {
+        document: UrlDocument,
+        file: Named,
+        url: Fetchable,
+    },
+    /// Holds more than `max` bytes, `declared` where its response declares
+    /// how many.
+    TooLarge {
+        document: UrlDocument,
+        declared: Option<u64>,
+        max: u64,
+    },
+    Failed(SharedString),
+    /// Fetched from a URL repeating a file open or being opened, which the
+    /// user chose not to open again; asked for at the URL it holds.
+    Skipped(Fetchable),
+}
+
+#[cfg(target_family = "wasm")]
+impl Fetch {
+    fn of(document: UrlDocument, fetched: Result<bviz_ui_web::Fetched, FetchError>) -> Self {
+        match fetched {
+            Ok(bviz_ui_web::Fetched {
+                document: file,
+                url,
+            }) => Self::Fetched {
+                document,
+                file,
+                url,
+            },
+            Err(FetchError::TooLarge { declared, max })
+                if raised_limit(declared, max).is_some() =>
+            {
+                Self::TooLarge {
+                    document,
+                    declared,
+                    max,
+                }
+            }
+            Err(error) => Self::Failed(fetch_failure(&error).into()),
+        }
+    }
+
+    /// The identity of the file a document came from where a redirect took
+    /// it elsewhere than the URL the window screened it by.
+    fn redirected_to(&self) -> Option<FileIdentity> {
+        match self {
+            Self::Fetched { document, url, .. } if *url != document.url => {
+                Some(FileIdentity::Url(url.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    fn label(&self) -> Option<SharedString> {
+        match self {
+            Self::Fetched { document, .. } => Some(document.name.clone().into()),
+            _ => None,
+        }
+    }
+
+    /// Skips a document fetched, which goes unopened.
+    fn skip(&mut self) {
+        if let Self::Fetched { document, .. } = self {
+            *self = Self::Skipped(document.url.clone());
+        }
+    }
+}
+
+/// Why a document withdrawn from its opening did not open, which no note
+/// shows.
+#[cfg(target_family = "wasm")]
+const WITHDRAWN: SharedString = SharedString::new_static("");
+
+/// Accepts no response from an origin other than the one a document is
+/// fetched from.
+#[cfg(target_family = "wasm")]
+fn refuse_other_origins(_: &bviz_links::Origin) -> bool {
+    false
+}
+
+/// Starts fetching what `request` asks for, the document at `document` among
+/// those the opening `note` shows in the window `cx` updates, showing how much
+/// of it is read.
+#[cfg(all(target_family = "wasm", not(target_feature = "atomics")))]
+fn start_fetch(
+    request: Request,
+    note: u64,
+    document: usize,
+    cx: &mut Context<Workspace>,
+) -> Result<
+    (
+        bviz_ui_web::Cancel,
+        impl Future<Output = Result<bviz_ui_web::Fetched, FetchError>> + use<>,
+    ),
+    FetchError,
+> {
+    let progress = fetch_progress(cx.weak_entity(), cx.to_async(), note, document);
+    bviz_ui_web::fetch(request, refuse_other_origins, progress)
+}
+
+/// Starts fetching what `request` asks for, which tells nothing of how much
+/// of it is read before bviz's threads read it.
+#[cfg(all(target_family = "wasm", target_feature = "atomics"))]
+fn start_fetch(
+    request: Request,
+    _note: u64,
+    _document: usize,
+    _cx: &mut Context<Workspace>,
+) -> Result<
+    (
+        bviz_ui_web::Cancel,
+        impl Future<Output = Result<bviz_ui_web::Fetched, FetchError>> + use<>,
+    ),
+    FetchError,
+> {
+    bviz_ui_web::fetch(request, refuse_other_origins)
+}
+
+/// What tells the opening `note` shows in the window `this` frames how much
+/// of the document at `document` among those it fetches is read; breaks off
+/// the fetch where the window has gone.
+#[cfg(all(target_family = "wasm", not(target_feature = "atomics")))]
+fn fetch_progress(
+    this: WeakEntity<Workspace>,
+    mut cx: gpui::AsyncApp,
+    note: u64,
+    document: usize,
+) -> impl FnMut(u64, Option<u64>) -> std::ops::ControlFlow<()> {
+    use std::ops::ControlFlow;
+    move |read, total| {
+        let shown = this.update(&mut cx, |workspace, cx| {
+            if let Some(opening) = workspace.opening_mut(note) {
+                opening.fetched(document, read, total);
+                cx.notify();
+            }
+        });
+        match shown {
+            Ok(()) => ControlFlow::Continue(()),
+            Err(_) => ControlFlow::Break(()),
+        }
+    }
+}
+
 /// `files`, handed over by the browser, each with the identity the browser
 /// tells of it.
 #[cfg(target_family = "wasm")]
@@ -3448,8 +3958,14 @@ async fn read_and_open(
     let Some(read) = read_ahead(&this, pending.note, files, cx).await else {
         return;
     };
+    let read = (read.into_iter().zip(identities))
+        .map(|(file, identity)| match file {
+            Ok(file) => Ok((Identified { file, identity }, None)),
+            Err(unread) => Err(unread.error.to_string().into()),
+        })
+        .collect();
     this.update_in(cx, |workspace, window, cx| {
-        workspace.open_read(pending, read, identities, window, cx)
+        workspace.open_read(pending, read, window, cx)
     })
     .ok();
 }
@@ -3558,7 +4074,7 @@ fn file_list(
     let line = |(at, (label, shown)): (usize, (&SharedString, Shown<'_>))| {
         let state = div().flex_1().min_w_0();
         let state = match shown {
-            #[cfg(any(test, all(target_family = "wasm", not(target_feature = "atomics"))))]
+            #[cfg(any(test, target_family = "wasm"))]
             Shown::Plain(text) => state.text_color(colors.text_muted).child(text),
             Shown::Busy(text) => state
                 .flex()

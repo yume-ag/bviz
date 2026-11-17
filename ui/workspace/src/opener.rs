@@ -2,6 +2,7 @@ use crate::file_identity::BatchId;
 use crate::opening::{Failure, Opening, Unopened};
 use crate::{Identified, Workspace};
 use bviz_input::Named;
+use bviz_sniff::Kind;
 use gpui::{App, AsyncApp, Global, Task, WeakEntity, Window};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -12,7 +13,11 @@ use std::rc::Rc;
 #[derive(Clone)]
 pub struct PathOpener(Rc<Open>);
 
-type Open = dyn Fn(Vec<Identified<Named>>, PendingOpen, &mut Window, &mut App);
+type Open = dyn Fn(Vec<Handed>, PendingOpen, &mut Window, &mut App);
+
+/// A file handed to the app to open, with the kind to read it as where one is
+/// named for it; its head tells what it holds where none is.
+pub type Handed = (Identified<Named>, Option<Kind>);
 
 impl Global for PathOpener {}
 
@@ -25,15 +30,13 @@ impl PathOpener {
     /// it, through [`Member::read_from`](crate::Member::read_from). `open`
     /// runs inside an update of that workspace, so it reaches the workspace
     /// only from work it defers, such as a task it spawns on `window`.
-    pub fn new(
-        open: impl Fn(Vec<Identified<Named>>, PendingOpen, &mut Window, &mut App) + 'static,
-    ) -> Self {
+    pub fn new(open: impl Fn(Vec<Handed>, PendingOpen, &mut Window, &mut App) + 'static) -> Self {
         Self(Rc::new(open))
     }
 
     pub(crate) fn open(
         &self,
-        files: Vec<Identified<Named>>,
+        files: Vec<Handed>,
         pending: PendingOpen,
         window: &mut Window,
         cx: &mut App,

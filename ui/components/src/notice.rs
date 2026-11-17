@@ -61,20 +61,32 @@ const BYTE_UNIT_STEP: f64 = 1000.0;
 
 /// `read` of `total` bytes, both in the unit `total` reads best in.
 pub fn byte_progress(read: u64, total: u64) -> String {
-    let mut scale = BYTE_UNIT_STEP;
-    let mut unit = BYTE_UNITS[0];
-    for larger in &BYTE_UNITS[1..] {
-        if (total as f64) < scale * BYTE_UNIT_STEP {
-            break;
-        }
-        scale *= BYTE_UNIT_STEP;
-        unit = larger;
-    }
+    let (scale, unit) = byte_unit(total);
     format!(
         "{:.1} of {:.1} {unit}",
         read as f64 / scale,
         total as f64 / scale
     )
+}
+
+/// `bytes`, in the unit it reads best in.
+pub fn byte_size(bytes: u64) -> String {
+    let (scale, unit) = byte_unit(bytes);
+    format!("{:.1} {unit}", bytes as f64 / scale)
+}
+
+/// The unit `bytes` reads best in, and how many bytes it counts.
+fn byte_unit(bytes: u64) -> (f64, &'static str) {
+    let mut scale = BYTE_UNIT_STEP;
+    let mut unit = BYTE_UNITS[0];
+    for larger in &BYTE_UNITS[1..] {
+        if (bytes as f64) < scale * BYTE_UNIT_STEP {
+            break;
+        }
+        scale *= BYTE_UNIT_STEP;
+        unit = larger;
+    }
+    (scale, unit)
 }
 
 impl<T> Source<Recorded<T>> {
@@ -167,6 +179,14 @@ mod tests {
         assert_eq!(byte_progress(MB - 1000, MB - 1000), "999.0 of 999.0 KB");
         assert_eq!(byte_progress(1000 * MB, 5000 * MB), "1.0 of 5.0 GB");
         assert_eq!(byte_progress(0, 0), "0.0 of 0.0 KB");
+    }
+
+    #[test]
+    fn a_size_reads_in_its_own_unit() {
+        assert_eq!(byte_size(1 << 30), "1.1 GB");
+        assert_eq!(byte_size(48 * MB), "48.0 MB");
+        assert_eq!(byte_size(500), "0.5 KB");
+        assert_eq!(byte_size(0), "0.0 KB");
     }
 
     #[test]

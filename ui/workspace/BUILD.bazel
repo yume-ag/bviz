@@ -15,12 +15,14 @@ rust_library(
     ],
     deps = [
         "//invocation",
+        "//sniff",
         "//ui/assets",
         "//ui/components",
         "//ui/playback",
         "//ui/shell",
         "//ui/theme",
         "//util/input",
+        "//util/links",
         "@crates//:clap",
         "@crates//:gpui",
         "@crates//:shlex",
@@ -34,4 +36,5 @@ rust_test(
     name = "workspace_test",
     size = "small",
     crate = ":workspace",
+    deps = ["@crates//:url"],
 )

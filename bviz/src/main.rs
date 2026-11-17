@@ -17,8 +17,8 @@ use bviz_ui_components::{ChoiceDialog, ChoiceDialogEvent, ChoiceItem};
 use bviz_ui_graph_args::{GraphFiles, GraphSource};
 use bviz_ui_session::Sharing;
 use bviz_ui_workspace::{
-    AppAction, Document, Documents, Failure, FileIdentity, Identified, Joinable, Member, Panel,
-    PathOpener, PendingOpen, Shared, ViewKind, Workspace, named_label,
+    AppAction, Document, Documents, Failure, FileIdentity, Handed, Identified, Joinable, Member,
+    Panel, PathOpener, PendingOpen, Shared, ViewKind, Workspace, named_label,
 };
 #[cfg(not(target_family = "wasm"))]
 use clap::Parser;
@@ -226,12 +226,7 @@ fn open_invocation_files(
 
 /// Opens `files` as `pending`, once a background task has told what each
 /// holds.
-fn open_files(
-    files: Vec<Identified<Named>>,
-    pending: PendingOpen,
-    window: &mut Window,
-    cx: &mut App,
-) {
+fn open_files(files: Vec<Handed>, pending: PendingOpen, window: &mut Window, cx: &mut App) {
     open_classified(move || classify::classify(files), pending, window, cx);
 }
 
@@ -335,13 +330,12 @@ fn ask_kinds(
             let Some(unknown) = held.take() else {
                 return;
             };
-            let chosen: Vec<(Identified<Named>, bviz_sniff::Kind)> =
-                (unknown.into_iter().zip(chosen))
-                    .filter_map(|(named, &kind)| Some((named, kind?)))
-                    .collect();
+            let chosen: Vec<Handed> = (unknown.into_iter().zip(chosen))
+                .filter_map(|(named, &kind)| Some((named, Some(kind?))))
+                .collect();
             if !chosen.is_empty() {
                 let pending = workspace.begin_opening(chosen.iter().map(|(named, _)| named), cx);
-                open_classified(move || classify::classify_as(chosen), pending, window, cx);
+                open_classified(move || classify::classify(chosen), pending, window, cx);
             }
         },
         window,
