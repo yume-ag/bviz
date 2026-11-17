@@ -57,7 +57,9 @@ bazel run -c opt //web:serve
 What it serves is `//web:site`, the directory a static host would serve. It
 sends the headers the page needs: the wasm media type, cross-origin isolation,
 which lets the page share memory between threads, and a content security policy
-that admits no inline script or style. `--port` picks another port, and
+that admits no inline script or style. `--port` picks another port,
+`--config` serves the file it names as `bviz-config.json`, the deployment
+config the page reads as it starts, of which the site has none, and
 `--no-isolation` leaves out the cross-origin isolation headers, as a static
 host does. The page then reloads once to isolate itself through a service
 worker, and where the browser refuses that, shows a banner saying bviz cannot

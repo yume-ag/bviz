@@ -6,6 +6,7 @@
 mod app_actions;
 mod arrangement;
 mod carry;
+mod deployment;
 mod documents;
 mod documents_menu;
 mod drag_icon;
@@ -30,6 +31,7 @@ mod workspace;
 pub use app_actions::AppAction;
 pub(crate) use app_actions::AppActions;
 pub(crate) use arrangement::{Arrangement, Maximize};
+pub use deployment::{deployment_config, set_deployment_config};
 pub use documents::{Closed, DocumentId, Documents, Joinable, ViewSpec};
 pub(crate) use documents::{OpenDocument, ViewId, ViewState, WindowsChanged};
 pub use file_identity::{FileIdentity, Identified};
