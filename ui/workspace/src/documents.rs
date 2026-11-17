@@ -857,6 +857,24 @@ impl<S> Registry<S> {
             .flat_map(|held| &held.read_from)
     }
 
+    /// The files `document` was read from that no other document was.
+    #[cfg(any(test, all(target_family = "wasm", target_feature = "atomics")))]
+    pub(crate) fn read_only_by(&self, document: DocumentId) -> Vec<FileIdentity> {
+        let Some(closing) = self.registered(document) else {
+            return Vec::new();
+        };
+        let elsewhere: std::collections::HashSet<&FileIdentity> = (self.documents.iter())
+            .filter(|other| other.id != document)
+            .flat_map(Registered::members)
+            .flat_map(|held| &held.read_from)
+            .collect();
+        (closing.members())
+            .flat_map(|held| &held.read_from)
+            .filter(|identity| !elsewhere.contains(identity))
+            .cloned()
+            .collect()
+    }
+
     /// The documents every file of which was read from `identity` alone.
     #[cfg(all(target_family = "wasm", target_feature = "atomics"))]
     pub(crate) fn read_only_from(&self, identity: &FileIdentity) -> Vec<DocumentId> {
@@ -1010,6 +1028,19 @@ pub(crate) fn close(
         None::<()>
     });
     here.drop_panels_of(document, window, cx);
+    // Cancelling a file a window is opening again would fail that opening.
+    #[cfg(all(target_family = "wasm", target_feature = "atomics"))]
+    {
+        let read_only_by = documents.read(cx).read_only_by(document);
+        let opening = here.being_opened(&documents, cx.entity_id(), cx);
+        let unshared: Vec<FileIdentity> = (read_only_by.into_iter())
+            .filter(|identity| !opening.contains(identity))
+            .collect();
+        let fetches = cx.default_global::<crate::url_documents::UrlFetches>();
+        unshared
+            .iter()
+            .for_each(|identity| fetches.cancel(identity));
+    }
     documents.update(cx, |documents, cx| documents.forget(document, cx));
 }
 
@@ -1702,6 +1733,20 @@ mod tests {
 
     fn files_read(registry: &TestRegistry) -> Vec<FileIdentity> {
         registry.read_from().cloned().collect()
+    }
+
+    #[test]
+    fn a_document_is_read_alone_from_the_files_no_other_was_read_from() {
+        let mut registry = TestRegistry::new();
+        let graph = member("graph", &[GRAPH]).read_from(read_from(&["query.pb", "aquery.pb"]));
+        let graph = opened_unshown(&mut registry, lone(graph));
+        let again = member("graph", &[GRAPH]).read_from(read_from(&["aquery.pb"]));
+        let again = opened_unshown(&mut registry, lone(again));
+        assert_eq!(registry.read_only_by(graph), read_from(&["query.pb"]));
+        assert_eq!(registry.read_only_by(again), Vec::new());
+        registry.remove(graph);
+        assert_eq!(registry.read_only_by(again), read_from(&["aquery.pb"]));
+        assert_eq!(registry.read_only_by(graph), Vec::new());
     }
 
     #[test]

@@ -16,6 +16,10 @@ pub struct Fetched {
     pub document: Named,
     /// Where the document came from, after any redirect.
     pub url: Fetchable,
+    /// What cancels the fetch as bviz's threads read the document, failing
+    /// every read of it after.
+    #[cfg(target_feature = "atomics")]
+    pub cancel: Cancel,
 }
 
 /// The options of every request for a document: a cross-origin read the

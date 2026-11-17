@@ -216,16 +216,22 @@ class Document {
   }
 
   cancel() {
-    this.cancelling.abort();
+    this.abandon();
     this.failWith(answers.fetch.cancelled);
   }
 
   close() {
+    this.abandon();
+    this.decide(null);
+    this.wake();
+  }
+
+  // Aborts every request for the document and lets go of what it holds ahead.
+  abandon() {
+    this.cancelling.abort();
     this.stream?.controller.abort();
     this.stream = null;
     this.empty();
-    this.decide(null);
-    this.wake();
   }
 
   // Fetches the document's bytes from `start`, to `end` where it is given,

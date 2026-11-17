@@ -176,11 +176,71 @@ impl Oversize {
     }
 }
 
+/// What cancels the fetch of a document.
+#[cfg(any(test, all(target_family = "wasm", target_feature = "atomics")))]
+pub(crate) trait Cancel: PartialEq {
+    fn cancel(&self);
+}
+
+#[cfg(all(target_family = "wasm", target_feature = "atomics"))]
+impl Cancel for bviz_ui_web::Cancel {
+    fn cancel(&self) {
+        bviz_ui_web::Cancel::cancel(self);
+    }
+}
+
+/// What cancels the fetch of each document bviz's threads are reading as it
+/// is fetched, by the file it is read from, so that closing the documents read
+/// from it ends its fetch and fails the reads waiting on it.
+#[cfg(any(test, all(target_family = "wasm", target_feature = "atomics")))]
+pub(crate) struct Fetches<C>(std::collections::HashMap<crate::FileIdentity, Vec<C>>);
+
+#[cfg(any(test, all(target_family = "wasm", target_feature = "atomics")))]
+impl<C> Default for Fetches<C> {
+    fn default() -> Self {
+        Self(Default::default())
+    }
+}
+
+/// The fetches of the session's documents.
+#[cfg(all(target_family = "wasm", target_feature = "atomics"))]
+pub(crate) type UrlFetches = Fetches<bviz_ui_web::Cancel>;
+
+#[cfg(all(target_family = "wasm", target_feature = "atomics"))]
+impl Global for UrlFetches {}
+
+#[cfg(any(test, all(target_family = "wasm", target_feature = "atomics")))]
+impl<C: Cancel> Fetches<C> {
+    pub(crate) fn hold(&mut self, read_from: crate::FileIdentity, cancel: C) {
+        self.0.entry(read_from).or_default().push(cancel);
+    }
+
+    /// Lets go of `cancel`, held for a fetch of `read_from` whose read has
+    /// ended.
+    pub(crate) fn release(&mut self, read_from: &crate::FileIdentity, cancel: &C) {
+        if let Some(held) = self.0.get_mut(read_from) {
+            held.retain(|other| other != cancel);
+            if held.is_empty() {
+                self.0.remove(read_from);
+            }
+        }
+    }
+
+    /// Cancels every fetch of the file `read_from`, which then reads no
+    /// further.
+    pub(crate) fn cancel(&mut self, read_from: &crate::FileIdentity) {
+        for cancel in self.0.remove(read_from).into_iter().flatten() {
+            cancel.cancel();
+        }
+    }
+}
+
 /// A document read once, in order, by bviz's threads, which tells the window
 /// thread where the read finds it holds more than it may.
 #[cfg(any(test, all(target_family = "wasm", target_feature = "atomics")))]
 pub(crate) mod watched {
     use super::fetch_failure;
+    use bviz_input::{Named, ReadAt};
     use bviz_links::fetch::FetchError;
     use std::future::Future;
     use std::io::{self, Read};
@@ -206,22 +266,34 @@ pub(crate) mod watched {
     /// Resolves to how the read of the document [`watch`] watches ended.
     pub(crate) struct Ending(Arc<Mutex<Watch>>);
 
-    /// `reader`, read through a reader that resolves the [`Ending`] returned
+    /// `file`, read through a source that resolves the [`Ending`] returned
     /// as the read ends, and tells the reader why a document too large failed
-    /// as the window does.
-    pub(crate) fn watch(
-        reader: Box<dyn Read + Send + Sync>,
-    ) -> (Box<dyn Read + Send + Sync>, Ending) {
+    /// as the window does; given back as it is where it is held whole, read
+    /// through nothing.
+    pub(crate) fn watch(file: Named) -> Result<(Named, Ending), Named> {
         let watch = Arc::new(Mutex::new(Watch::default()));
-        let watched = Watched {
-            reader,
-            watch: Arc::clone(&watch),
+        let ending = Ending(Arc::clone(&watch));
+        let file = match file {
+            Named::Stream { name, reader, size } => Named::Stream {
+                name,
+                reader: Box::new(Watched { reader, watch }),
+                size,
+            },
+            Named::Seekable { name, source, size } => Named::Seekable {
+                name,
+                source: Box::new(Watched {
+                    reader: source,
+                    watch,
+                }),
+                size,
+            },
+            whole @ (Named::Path(_) | Named::Memory { .. }) => return Err(whole),
         };
-        (Box::new(watched), Ending(watch))
+        Ok((file, ending))
     }
 
-    struct Watched {
-        reader: Box<dyn Read + Send + Sync>,
+    struct Watched<R: ?Sized> {
+        reader: Box<R>,
         watch: Arc<Mutex<Watch>>,
     }
 
@@ -231,7 +303,7 @@ pub(crate) mod watched {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    impl Watched {
+    impl<R: ?Sized> Watched<R> {
         fn end(&self, ended: Ended) {
             let mut watch = lock(&self.watch);
             if watch.ended.is_none() {
@@ -241,29 +313,38 @@ pub(crate) mod watched {
                 }
             }
         }
-    }
 
-    impl Read for Watched {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            self.reader.read(buf).map_err(|error| {
-                let too_large = match error.get_ref().and_then(|inner| inner.downcast_ref()) {
-                    Some(fetch @ &FetchError::TooLarge { max, .. }) => {
-                        Some((max, fetch_failure(fetch)))
-                    }
-                    _ => None,
-                };
-                match too_large {
-                    Some((max, failure)) => {
-                        self.end(Ended::TooLarge { max });
-                        io::Error::other(failure)
-                    }
-                    None => error,
+        /// `error`, which a read met, as the reader is told of it.
+        fn failed(&self, error: io::Error) -> io::Error {
+            let too_large = match error.get_ref().and_then(|inner| inner.downcast_ref()) {
+                Some(fetch @ &FetchError::TooLarge { max, .. }) => {
+                    Some((max, fetch_failure(fetch)))
                 }
-            })
+                _ => None,
+            };
+            match too_large {
+                Some((max, failure)) => {
+                    self.end(Ended::TooLarge { max });
+                    io::Error::other(failure)
+                }
+                None => error,
+            }
         }
     }
 
-    impl Drop for Watched {
+    impl Read for Watched<dyn Read + Send + Sync> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.reader.read(buf).map_err(|error| self.failed(error))
+        }
+    }
+
+    impl ReadAt for Watched<dyn ReadAt> {
+        fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+            (self.reader.read_at(buf, offset)).map_err(|error| self.failed(error))
+        }
+    }
+
+    impl<R: ?Sized> Drop for Watched<R> {
         fn drop(&mut self) {
             self.end(Ended::Dropped);
         }
@@ -294,8 +375,9 @@ pub(crate) mod watched {
 
 #[cfg(test)]
 mod tests {
-    use super::watched::{Ended, watch};
+    use super::watched::{Ended, Ending, watch};
     use super::*;
+    use bviz_input::{Named, ReadAt};
     use std::io::{self, Read};
     use url::Url;
 
@@ -304,6 +386,31 @@ mod tests {
     fn document(name: &str) -> UrlDocument {
         let url = Url::parse(&format!("https://ci.example/runs/1/{name}")).unwrap();
         UrlDocument::new(Fetchable::new(url).unwrap(), Credentials::Omit, GB)
+    }
+
+    /// A cancel numbered `0`, which counts its cancels in `1`.
+    #[derive(PartialEq)]
+    struct Counted(u32, std::rc::Rc<std::cell::Cell<u32>>);
+
+    impl Cancel for Counted {
+        fn cancel(&self) {
+            self.1.set(self.1.get() + 1);
+        }
+    }
+
+    #[test]
+    fn a_fetch_whose_read_ended_is_no_longer_held_or_cancelled() {
+        let file = crate::FileIdentity::Url(document("a.bep").url);
+        let (first, second) = (Default::default(), Default::default());
+        let mut fetches = Fetches::default();
+        fetches.hold(file.clone(), Counted(1, std::rc::Rc::clone(&first)));
+        fetches.hold(file.clone(), Counted(2, std::rc::Rc::clone(&second)));
+        fetches.release(&file, &Counted(1, std::rc::Rc::clone(&first)));
+        fetches.cancel(&file);
+        assert_eq!((first.get(), second.get()), (0, 1));
+        fetches.hold(file.clone(), Counted(3, std::rc::Rc::clone(&first)));
+        fetches.release(&file, &Counted(3, std::rc::Rc::clone(&first)));
+        assert!(fetches.0.is_empty());
     }
 
     #[test]
@@ -445,6 +552,18 @@ mod tests {
         reader.read_to_end(&mut read).map(|_| read)
     }
 
+    fn watch_stream(failing: Failing) -> (Box<dyn Read + Send + Sync>, Ending) {
+        let file = Named::Stream {
+            name: "a.bep".into(),
+            reader: Box::new(failing),
+            size: None,
+        };
+        match watch(file) {
+            Ok((Named::Stream { reader, .. }, ending)) => (reader, ending),
+            _ => panic!("a stream is watched as a stream"),
+        }
+    }
+
     #[test]
     fn a_read_past_the_most_ends_the_watch_and_reads_as_the_window_says_it() {
         let failing = Failing {
@@ -456,7 +575,7 @@ mod tests {
                 })
             },
         };
-        let (mut reader, ending) = watch(Box::new(failing));
+        let (mut reader, ending) = watch_stream(failing);
         let error = read_whole(&mut reader).unwrap_err();
         assert_eq!(
             error.to_string(),
@@ -473,11 +592,58 @@ mod tests {
             served: b"",
             failure: || io::Error::other(FetchError::Stalled),
         };
-        let (mut reader, ending) = watch(Box::new(failing));
+        let (mut reader, ending) = watch_stream(failing);
         let error = read_whole(&mut reader).unwrap_err();
         assert_eq!(error.to_string(), FetchError::Stalled.to_string());
         assert_eq!(ending.ended(), None);
         drop(reader);
         assert_eq!(ending.ended(), Some(Ended::Dropped));
+    }
+
+    struct TooLargeAt;
+
+    impl ReadAt for TooLargeAt {
+        fn read_at(&self, _: &mut [u8], _: u64) -> io::Result<usize> {
+            Err(io::Error::other(FetchError::TooLarge {
+                declared: None,
+                max: 4000,
+            }))
+        }
+    }
+
+    fn watch_too_large_at() -> (Box<dyn ReadAt>, Ending) {
+        let file = Named::Seekable {
+            name: "a.profile.gz".into(),
+            source: Box::new(TooLargeAt),
+            size: 8000,
+        };
+        match watch(file) {
+            Ok((Named::Seekable { source, .. }, ending)) => (source, ending),
+            _ => panic!("a seekable document is watched as one"),
+        }
+    }
+
+    #[test]
+    fn a_seekable_documents_watch_ends_with_its_source() {
+        let (source, ending) = watch_too_large_at();
+        assert_eq!(ending.ended(), None);
+        drop(source);
+        assert_eq!(ending.ended(), Some(Ended::Dropped));
+    }
+
+    #[test]
+    fn a_seekable_document_read_past_the_most_ends_the_watch() {
+        let (source, ending) = watch_too_large_at();
+        source.read_at(&mut [0; 4], 0).unwrap_err();
+        assert_eq!(ending.ended(), Some(Ended::TooLarge { max: 4000 }));
+    }
+
+    #[test]
+    fn a_document_held_whole_is_not_watched() {
+        let file = Named::Memory {
+            name: "a.bep".into(),
+            bytes: Vec::new(),
+        };
+        assert!(matches!(watch(file), Err(Named::Memory { .. })));
     }
 }

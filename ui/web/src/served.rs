@@ -166,6 +166,7 @@ pub(crate) fn serve(files: Vec<File>) -> Vec<Result<Named, Unread>> {
 
 /// What cancels the fetch of a document, which then fails as
 /// [`FetchError::Cancelled`], as does every read of it after.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Cancel {
     server: u32,
     id: u32,
@@ -227,6 +228,7 @@ pub fn fetch(
         id: deciding.id,
         _window_thread: PhantomData,
     };
+    let cancels = cancel.clone();
     let fetched = async move {
         // Resolved with nothing where the server fails.
         let told = answered.await.unwrap_or(JsValue::UNDEFINED);
@@ -264,7 +266,11 @@ pub fn fetch(
                 size: length,
             },
         };
-        Ok(Fetched { document, url })
+        Ok(Fetched {
+            document,
+            url,
+            cancel: cancels,
+        })
     };
     Ok((cancel, fetched))
 }

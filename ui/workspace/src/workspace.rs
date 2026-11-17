@@ -1129,11 +1129,14 @@ impl Workspace {
                     document,
                     file,
                     url,
+                    #[cfg(target_feature = "atomics")]
+                    cancel,
                 } => {
                     let identity = FileIdentity::Url(url);
                     held.push(identity.clone());
                     #[cfg(target_feature = "atomics")]
-                    let file = self.watch_size(file, &document, identity.clone(), window, cx);
+                    let file =
+                        self.watch_read(file, &document, identity.clone(), cancel, window, cx);
                     let file = Identified {
                         file,
                         identity: Some(identity),
@@ -1212,21 +1215,26 @@ impl Workspace {
 
     /// `file`, fetched for `document` and held as `read_from`, read through a
     /// reader that offers to fetch the document again where the read finds
-    /// it too large to fetch.
+    /// it too large to fetch. The session holds the fetch's `cancel` until
+    /// the read ends.
     #[cfg(all(target_family = "wasm", target_feature = "atomics"))]
-    fn watch_size(
+    fn watch_read(
         &self,
         file: Named,
         document: &UrlDocument,
         read_from: FileIdentity,
+        cancel: bviz_ui_web::Cancel,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Named {
+        use crate::url_documents::UrlFetches;
         use crate::url_documents::watched::{Ended, watch};
-        let Named::Stream { name, reader, size } = file else {
-            return file;
+        let (file, ending) = match watch(file) {
+            Ok(watched) => watched,
+            Err(whole) => return whole,
         };
-        let (reader, ending) = watch(reader);
+        cx.default_global::<UrlFetches>()
+            .hold(read_from.clone(), cancel.clone());
         let document = document.clone();
         cx.spawn_in(window, async move |this, cx| {
             if let Ended::TooLarge { max } = ending.await {
@@ -1235,9 +1243,14 @@ impl Workspace {
                 }))
                 .ok();
             }
+            (cx.update(|_, cx| {
+                cx.default_global::<UrlFetches>()
+                    .release(&read_from, &cancel)
+            }))
+            .ok();
         })
         .detach();
-        Named::Stream { name, reader, size }
+        file
     }
 
     /// Replaces what tells of `document`, read from `read_from` until the
@@ -1534,15 +1547,26 @@ impl Workspace {
         let documents = Documents::global(cx);
         let here = cx.entity_id();
         let cx: &App = cx;
-        let documents = documents.read(cx);
-        let open: HashSet<&FileIdentity> = documents.read_from().collect();
+        let open: HashSet<&FileIdentity> = documents.read(cx).read_from().collect();
+        let pending = self.being_opened(&documents, here, cx);
+        let batch = batch.iter().map(|named| named.identity.as_ref());
+        repeats(batch, &open, &pending)
+    }
+
+    /// The files every window of the session of `documents` is opening, of
+    /// this one, whose workspace is `here`, among them.
+    pub(crate) fn being_opened<'a>(
+        &'a self,
+        documents: &Entity<Documents>,
+        here: EntityId,
+        cx: &'a App,
+    ) -> HashSet<&'a FileIdentity> {
         let mut pending: HashSet<&FileIdentity> = self.batches.files().collect();
-        let others = documents.workspaces();
+        let others = documents.read(cx).workspaces();
         for other in others.iter().filter(|other| other.entity_id() != here) {
             pending.extend(other.read(cx).batches.files());
         }
-        let batch = batch.iter().map(|named| named.identity.as_ref());
-        repeats(batch, &open, &pending)
+        pending
     }
 
     /// Hands `files` to the app's [`PathOpener`] to open as `pending`, which
@@ -3776,6 +3800,8 @@ enum Fetch {
         document: UrlDocument,
         file: Named,
         url: Fetchable,
+        #[cfg(target_feature = "atomics")]
+        cancel: bviz_ui_web::Cancel,
     },
     /// Holds more than `max` bytes, `declared` where its response declares
     /// how many.
@@ -3797,10 +3823,14 @@ impl Fetch {
             Ok(bviz_ui_web::Fetched {
                 document: file,
                 url,
+                #[cfg(target_feature = "atomics")]
+                cancel,
             }) => Self::Fetched {
                 document,
                 file,
                 url,
+                #[cfg(target_feature = "atomics")]
+                cancel,
             },
             Err(FetchError::TooLarge { declared, max })
                 if raised_limit(declared, max).is_some() =>
