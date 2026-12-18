@@ -3,6 +3,7 @@
 
 use crate::named_label;
 use bviz_input::Named;
+use bviz_links::Fetchable;
 use gpui::SharedString;
 use std::fmt::Display;
 
@@ -10,6 +11,23 @@ use std::fmt::Display;
 pub(crate) struct OpeningFile {
     pub(crate) label: SharedString,
     pub(crate) state: FileState,
+    /// The URL a document fetched by URL is asked for at; `None` for a file.
+    pub(crate) fetched_from: Option<Fetchable>,
+    /// Taken out of what the opening shows and leaves unopened, as a document
+    /// a note of its own tells of, or one the user chose not to open again.
+    pub(crate) withdrawn: bool,
+}
+
+impl OpeningFile {
+    /// A file of `label` in `state`.
+    pub(crate) fn file(label: SharedString, state: FileState) -> Self {
+        Self {
+            label,
+            state,
+            fetched_from: None,
+            withdrawn: false,
+        }
+    }
 }
 
 pub(crate) enum FileState {
@@ -17,6 +35,10 @@ pub(crate) enum FileState {
     /// `total` bytes so far.
     #[cfg(any(test, all(target_family = "wasm", not(target_feature = "atomics"))))]
     Reading { read: u64, total: u64 },
+    /// Being fetched by URL: `read` bytes of it so far, of the `total` its
+    /// response declares where it declares one.
+    #[cfg(any(test, target_family = "wasm"))]
+    Fetching { read: u64, total: Option<u64> },
     /// Handed to the app, which is telling what it holds and opening its views.
     Opening,
     /// Why it does not open.
@@ -44,6 +66,7 @@ impl Failure {
 struct Unopenable {
     label: SharedString,
     reason: SharedString,
+    fetched_from: Option<Fetchable>,
 }
 
 /// Files named to a window together, some still on their way to their views.
@@ -55,17 +78,21 @@ pub(crate) struct Unopened(Vec<Unopenable>);
 
 /// How a line shows its file's state.
 pub(crate) enum Shown<'a> {
-    #[cfg(any(test, all(target_family = "wasm", not(target_feature = "atomics"))))]
+    #[cfg(any(test, target_family = "wasm"))]
     Plain(SharedString),
-    /// Work under way with no progress to report, which the line marks as
-    /// busy so it does not read as stalled.
-    Busy(&'static str),
+    /// Work under way with no end to measure its progress against, which the
+    /// line marks as busy so it does not read as stalled.
+    Busy(SharedString),
     Error(&'a SharedString),
 }
 
 /// What a file still being opened shows in place of a measure of progress,
 /// which the app's opening does not report.
 const OPENING: &str = "opening";
+
+/// What a document being fetched shows before its first bytes arrive.
+#[cfg(any(test, target_family = "wasm"))]
+const FETCHING: &str = "fetching";
 
 /// Why a file the app was handed but never settled did not open.
 const LOST: &str = "did not finish opening";
@@ -80,10 +107,7 @@ impl Opening {
     pub(crate) fn labelled(labels: impl IntoIterator<Item = SharedString>) -> Self {
         Self(
             (labels.into_iter())
-                .map(|label| OpeningFile {
-                    label,
-                    state: FileState::Opening,
-                })
+                .map(|label| OpeningFile::file(label, FileState::Opening))
                 .collect(),
         )
     }
@@ -136,10 +160,12 @@ impl Opening {
 
     fn unopened(self) -> Option<Unopened> {
         let failed: Vec<Unopenable> = (self.0.into_iter())
+            .filter(|file| !file.withdrawn)
             .filter_map(|file| match file.state {
                 FileState::Failed(reason) => Some(Unopenable {
                     label: file.label,
                     reason,
+                    fetched_from: file.fetched_from,
                 }),
                 _ => None,
             })
@@ -147,21 +173,45 @@ impl Opening {
         (!failed.is_empty()).then_some(Unopened(failed))
     }
 
-    pub(crate) fn heading(&self) -> String {
-        format!("Opening {}…", files_counted(self.0.len()))
+    fn shown(&self) -> impl Iterator<Item = &OpeningFile> {
+        self.0.iter().filter(|file| !file.withdrawn)
+    }
+
+    /// `None` where every file is withdrawn.
+    pub(crate) fn heading(&self) -> Option<String> {
+        let counted = Counted::of(self.shown().map(|file| &file.fetched_from));
+        (counted.count > 0).then(|| format!("Opening {}…", counted.text()))
     }
 
     /// Each file's label and state, in the order the files were named.
     pub(crate) fn lines(&self) -> Vec<(&SharedString, Shown<'_>)> {
-        (self.0.iter())
+        (self.shown())
             .map(|file| (&file.label, file.state.shown()))
             .collect()
+    }
+
+    /// Withdraws the documents fetched from `url`.
+    #[cfg(any(test, target_family = "wasm"))]
+    pub(crate) fn withdraw(&mut self, url: &Fetchable) {
+        for file in &mut self.0 {
+            if file.fetched_from.as_ref() == Some(url) {
+                file.withdrawn = true;
+            }
+        }
     }
 }
 
 impl Unopened {
     pub(crate) fn heading(&self) -> String {
-        format!("Cannot open {}", files_counted(self.0.len()))
+        unopened_heading(Counted::of(self.0.iter().map(|file| &file.fetched_from)))
+    }
+
+    /// Drops the documents fetched from `url`; `None` where none is left.
+    #[cfg(any(test, target_family = "wasm"))]
+    pub(crate) fn withdraw(mut self, url: &Fetchable) -> Option<Self> {
+        self.0
+            .retain(|file| file.fetched_from.as_ref() != Some(url));
+        (!self.0.is_empty()).then_some(self)
     }
 
     /// Each file's label and why it did not open, in the order the files
@@ -180,17 +230,50 @@ impl FileState {
             Self::Reading { read, total } => {
                 Shown::Plain(bviz_ui_components::byte_progress(*read, *total).into())
             }
-            Self::Opening => Shown::Busy(OPENING),
+            #[cfg(any(test, target_family = "wasm"))]
+            Self::Fetching { read, total } => match (read, total) {
+                (_, Some(total)) => {
+                    Shown::Plain(bviz_ui_components::byte_progress(*read, *total).into())
+                }
+                (0, None) => Shown::Busy(FETCHING.into()),
+                (read, None) => Shown::Busy(bviz_ui_components::byte_size(*read).into()),
+            },
+            Self::Opening => Shown::Busy(OPENING.into()),
             Self::Failed(reason) => Shown::Error(reason),
         }
     }
 }
 
-/// `count` files, as a heading counts them.
-fn files_counted(count: usize) -> String {
-    match count {
-        1 => "1 file".to_owned(),
-        count => format!("{count} files"),
+/// The heading of a note of `count` files that did not open.
+pub(crate) fn unopened_heading(count: Counted) -> String {
+    format!("Cannot open {}", count.text())
+}
+
+/// How many files a heading counts, and whether any was fetched by URL.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Counted {
+    pub(crate) count: usize,
+    pub(crate) any_fetched: bool,
+}
+
+impl Counted {
+    fn of<'a>(fetched_from: impl IntoIterator<Item = &'a Option<Fetchable>>) -> Self {
+        let mut counted = Self::default();
+        for url in fetched_from {
+            counted.count += 1;
+            counted.any_fetched |= url.is_some();
+        }
+        counted
+    }
+
+    /// The files as a heading counts them: as documents where any is fetched
+    /// by URL, as a file is a document too.
+    fn text(self) -> String {
+        let noun = if self.any_fetched { "document" } else { "file" };
+        match self.count {
+            1 => format!("1 {noun}"),
+            count => format!("{count} {noun}s"),
+        }
     }
 }
 
@@ -205,9 +288,8 @@ mod reading {
         pub(crate) fn reading(files: impl IntoIterator<Item = (SharedString, u64)>) -> Self {
             Self(
                 (files.into_iter())
-                    .map(|(label, total)| OpeningFile {
-                        label,
-                        state: FileState::Reading { read: 0, total },
+                    .map(|(label, total)| {
+                        OpeningFile::file(label, FileState::Reading { read: 0, total })
                     })
                     .collect(),
             )
@@ -230,6 +312,49 @@ mod reading {
     }
 }
 
+/// What a window shows of documents being fetched by URL.
+#[cfg(any(test, target_family = "wasm"))]
+mod fetching {
+    use super::{FileState, Opening, OpeningFile};
+    use bviz_links::Fetchable;
+    use gpui::SharedString;
+
+    impl Opening {
+        /// Documents of the labels and URLs `documents` gives, none fetched
+        /// yet.
+        pub(crate) fn fetching(
+            documents: impl IntoIterator<Item = (SharedString, Fetchable)>,
+        ) -> Self {
+            Self(
+                (documents.into_iter())
+                    .map(|(label, url)| OpeningFile {
+                        label,
+                        state: FileState::Fetching {
+                            read: 0,
+                            total: None,
+                        },
+                        fetched_from: Some(url),
+                        withdrawn: false,
+                    })
+                    .collect(),
+            )
+        }
+
+        /// Records `read` bytes of the document at `document` fetched so far,
+        /// of the `total` its response declares.
+        #[cfg(any(test, not(target_feature = "atomics")))]
+        pub(crate) fn fetched(&mut self, document: usize, read: u64, total: Option<u64>) {
+            if let Some(OpeningFile {
+                state: state @ FileState::Fetching { .. },
+                ..
+            }) = self.0.get_mut(document)
+            {
+                *state = FileState::Fetching { read, total };
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -240,10 +365,10 @@ mod tests {
     }
 
     fn failed(label: &str, reason: &str) -> OpeningFile {
-        OpeningFile {
-            label: label.to_owned().into(),
-            state: FileState::Failed(reason.to_owned().into()),
-        }
+        OpeningFile::file(
+            label.to_owned().into(),
+            FileState::Failed(reason.to_owned().into()),
+        )
     }
 
     fn texts(lines: Vec<(&SharedString, Shown<'_>)>) -> Vec<(String, String)> {
@@ -251,7 +376,7 @@ mod tests {
             .map(|(label, shown)| {
                 let shown = match shown {
                     Shown::Plain(text) => text.to_string(),
-                    Shown::Busy(text) => text.to_owned(),
+                    Shown::Busy(text) => text.to_string(),
                     Shown::Error(reason) => format!("error: {reason}"),
                 };
                 (label.to_string(), shown)
@@ -261,9 +386,15 @@ mod tests {
 
     #[test]
     fn a_heading_counts_one_file_in_the_singular() {
-        assert_eq!(Opening::of(&[path("a.bep")]).heading(), "Opening 1 file…");
+        assert_eq!(
+            Opening::of(&[path("a.bep")]).heading().as_deref(),
+            Some("Opening 1 file…")
+        );
         let three = [path("a.bep"), path("b.pb"), path("c.profile.gz")];
-        assert_eq!(Opening::of(&three).heading(), "Opening 3 files…");
+        assert_eq!(
+            Opening::of(&three).heading().as_deref(),
+            Some("Opening 3 files…")
+        );
     }
 
     #[test]
@@ -284,15 +415,9 @@ mod tests {
     #[test]
     fn a_settled_opening_keeps_only_its_failures_in_the_order_named() {
         let opening = Opening::new(vec![
-            OpeningFile {
-                label: "a.bep".into(),
-                state: FileState::Opening,
-            },
+            OpeningFile::file("a.bep".into(), FileState::Opening),
             failed("b.pb", "unreadable"),
-            OpeningFile {
-                label: "c.log".into(),
-                state: FileState::Opening,
-            },
+            OpeningFile::file("c.log".into(), FileState::Opening),
         ]);
         let unopened = opening
             .settle(vec![Failure::new(0, "no such file")])
@@ -311,14 +436,8 @@ mod tests {
     fn a_failure_lands_on_the_line_of_the_file_at_its_place_among_those_opening() {
         let opening = Opening::new(vec![
             failed("a.pb", "unreadable"),
-            OpeningFile {
-                label: "b.pb".into(),
-                state: FileState::Opening,
-            },
-            OpeningFile {
-                label: "c.pb".into(),
-                state: FileState::Opening,
-            },
+            OpeningFile::file("b.pb".into(), FileState::Opening),
+            OpeningFile::file("c.pb".into(), FileState::Opening),
         ]);
         let unopened = opening
             .settle(vec![Failure::new(1, "no such file")])
@@ -350,14 +469,8 @@ mod tests {
     fn a_lost_opening_fails_every_file_still_on_its_way() {
         let opening = Opening::new(vec![
             failed("a.bep", "unreadable"),
-            OpeningFile {
-                label: "b.pb".into(),
-                state: FileState::Opening,
-            },
-            OpeningFile {
-                label: "c.pb".into(),
-                state: FileState::Reading { read: 0, total: 1 },
-            },
+            OpeningFile::file("b.pb".into(), FileState::Opening),
+            OpeningFile::file("c.pb".into(), FileState::Reading { read: 0, total: 1 }),
         ]);
         let unopened = opening.lose().expect("every file failed");
         assert_eq!(
@@ -372,6 +485,51 @@ mod tests {
 
     const MB: u64 = 1_000_000;
 
+    fn url(name: &str) -> Fetchable {
+        let url = url::Url::parse(&format!("https://ci.example/{name}")).unwrap();
+        Fetchable::new(url).unwrap()
+    }
+
+    fn fetched(name: &str) -> (SharedString, Fetchable) {
+        (name.to_owned().into(), url(name))
+    }
+
+    #[test]
+    fn a_heading_counts_documents_where_any_is_fetched_by_url() {
+        let fetching = Opening::fetching([fetched("a.bep")]);
+        assert_eq!(fetching.heading().as_deref(), Some("Opening 1 document…"));
+        let mixed = Opening::new(vec![
+            OpeningFile::file("a.bep".into(), FileState::Opening),
+            OpeningFile {
+                fetched_from: Some(url("b.pb")),
+                ..OpeningFile::file("b.pb".into(), FileState::Opening)
+            },
+        ]);
+        assert_eq!(mixed.heading().as_deref(), Some("Opening 2 documents…"));
+        let unopened = mixed.lose().expect("both failed");
+        assert_eq!(unopened.heading(), "Cannot open 2 documents");
+    }
+
+    #[test]
+    fn a_withdrawn_document_is_neither_shown_nor_left_unopened() {
+        let mut opening = Opening::fetching(["a.bep", "b.pb"].map(fetched));
+        opening.withdraw(&url("a.bep"));
+        assert_eq!(texts(opening.lines()), [("b.pb".into(), "fetching".into())]);
+        assert_eq!(opening.heading().as_deref(), Some("Opening 1 document…"));
+        opening.read_out(Vec::new());
+        let unopened = (opening.settle(vec![Failure::new(1, "unreadable")]))
+            .expect("the document not withdrawn failed");
+        assert_eq!(
+            texts(unopened.lines()),
+            [("b.pb".into(), "error: unreadable".into())]
+        );
+        assert!(unopened.withdraw(&url("b.pb")).is_none());
+        let mut gone = Opening::fetching([fetched("a.bep")]);
+        gone.withdraw(&url("a.bep"));
+        assert_eq!(gone.heading(), None);
+        assert!(gone.lose().is_none());
+    }
+
     #[test]
     fn a_file_being_read_shows_how_much_of_it_is_read() {
         let mut opening = Opening::reading([("a.bep".into(), 48 * MB), ("b.pb".into(), 1000)]);
@@ -382,6 +540,33 @@ mod tests {
             [
                 ("a.bep".into(), "16.0 of 48.0 MB".into()),
                 ("b.pb".into(), "1.0 of 1.0 KB".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_document_being_fetched_shows_what_is_fetched_of_what_is_declared() {
+        let mut opening = Opening::fetching(["a.bep", "b.pb", "c.log"].map(fetched));
+        opening.fetched(0, 16 * MB, Some(48 * MB));
+        opening.fetched(1, 3 * MB, None);
+        assert_eq!(
+            texts(opening.lines()),
+            [
+                ("a.bep".into(), "16.0 of 48.0 MB".into()),
+                ("b.pb".into(), "3.0 MB".into()),
+                ("c.log".into(), "fetching".into()),
+            ]
+        );
+        opening.read_out(vec![(2, "the server answered with HTTP status 404".into())]);
+        assert_eq!(
+            texts(opening.lines()),
+            [
+                ("a.bep".into(), "opening".into()),
+                ("b.pb".into(), "opening".into()),
+                (
+                    "c.log".into(),
+                    "error: the server answered with HTTP status 404".into()
+                ),
             ]
         );
     }

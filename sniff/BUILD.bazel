@@ -49,6 +49,7 @@ rust_library(
     crate_name = "bviz_sniff",
     visibility = [
         "//bviz:__pkg__",
+        "//ui/workspace:__pkg__",
         "//util/links:__pkg__",
     ],
     deps = [

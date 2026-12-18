@@ -17,13 +17,15 @@ use bviz_ui_components::{ChoiceDialog, ChoiceDialogEvent, ChoiceItem};
 use bviz_ui_graph_args::{GraphFiles, GraphSource};
 use bviz_ui_session::Sharing;
 use bviz_ui_workspace::{
-    AppAction, Document, Documents, Failure, FileIdentity, Identified, Joinable, Member, Panel,
-    PathOpener, PendingOpen, Shared, ViewKind, Workspace, named_label,
+    AppAction, Document, Documents, Failure, FileIdentity, Handed, Identified, Joinable, Member,
+    Panel, PathOpener, PendingOpen, Shared, ViewKind, Workspace, named_label,
 };
 #[cfg(not(target_family = "wasm"))]
 use clap::Parser;
 use classify::Classified;
-use gpui::{App, AppContext, ClipboardItem, Context, SharedString, WeakEntity, Window, actions};
+use gpui::{
+    App, AppContext, ClipboardItem, Context, SharedString, Task, WeakEntity, Window, actions,
+};
 use group::{File, Given, Kind, Open, Opening, Placing};
 use std::cell::Cell;
 use std::iter;
@@ -224,12 +226,7 @@ fn open_invocation_files(
 
 /// Opens `files` as `pending`, once a background task has told what each
 /// holds.
-fn open_files(
-    files: Vec<Identified<Named>>,
-    pending: PendingOpen,
-    window: &mut Window,
-    cx: &mut App,
-) {
+fn open_files(files: Vec<Handed>, pending: PendingOpen, window: &mut Window, cx: &mut App) {
     open_classified(move || classify::classify(files), pending, window, cx);
 }
 
@@ -241,13 +238,14 @@ fn open_classified(
     cx: &mut App,
 ) {
     let into = pending.workspace().clone();
-    off_thread(
+    let work = pending.work().clone();
+    work.hold(off_thread(
         classifying,
         move |classified, workspace, window, cx| place(classified, pending, workspace, window, cx),
         into,
         window,
         cx,
-    );
+    ));
 }
 
 /// Opens the files named on the command line, once `pending` has told what
@@ -259,7 +257,7 @@ fn open_named(
     window: &mut Window,
     cx: &mut App,
 ) {
-    off_thread(move || pending.join(), place_named, into, window, cx);
+    off_thread(move || pending.join(), place_named, into, window, cx).detach();
 }
 
 /// Opens what `named` tells of the files named on the command line into
@@ -278,24 +276,23 @@ fn place_named(
 }
 
 /// Runs `work` on a background task, as reading the file system must be, and
-/// then `then` with its result on the workspace `into`, while it stands.
+/// then `then` with its result on the workspace `into`, while it stands,
+/// unless the task returned is dropped first.
 fn off_thread<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
     then: impl FnOnce(T, &mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
     into: WeakEntity<Workspace>,
     window: &mut Window,
     cx: &mut App,
-) {
+) -> Task<()> {
     let working = cx.background_executor().spawn(async move { work() });
-    window
-        .spawn(cx, async move |cx| {
-            let worked = working.await;
-            into.update_in(cx, |workspace, window, cx| {
-                then(worked, workspace, window, cx);
-            })
-            .ok();
+    window.spawn(cx, async move |cx| {
+        let worked = working.await;
+        into.update_in(cx, |workspace, window, cx| {
+            then(worked, workspace, window, cx);
         })
-        .detach();
+        .ok();
+    })
 }
 
 /// What the dialog asking the kind of files says of why it asks.
@@ -312,7 +309,7 @@ fn ask_kinds(
     cx: &mut Context<Workspace>,
 ) {
     let choices = (classify::KINDS.iter())
-        .map(|&(kind, name)| (kind, SharedString::from(name)))
+        .map(|&kind| (kind, SharedString::from(kind.name())))
         .collect();
     let items = (unknown.iter()).map(|named| {
         ChoiceItem::new(named_label(&named.file)).detail(named.file.name().into_owned())
@@ -333,13 +330,12 @@ fn ask_kinds(
             let Some(unknown) = held.take() else {
                 return;
             };
-            let chosen: Vec<(Identified<Named>, bviz_sniff::Kind)> =
-                (unknown.into_iter().zip(chosen))
-                    .filter_map(|(named, &kind)| Some((named, kind?)))
-                    .collect();
+            let chosen: Vec<Handed> = (unknown.into_iter().zip(chosen))
+                .filter_map(|(named, &kind)| Some((named, Some(kind?))))
+                .collect();
             if !chosen.is_empty() {
                 let pending = workspace.begin_opening(chosen.iter().map(|(named, _)| named), cx);
-                open_classified(move || classify::classify_as(chosen), pending, window, cx);
+                open_classified(move || classify::classify(chosen), pending, window, cx);
             }
         },
         window,

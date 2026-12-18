@@ -1206,6 +1206,8 @@ version = "0.1.0"
 dependencies = [
  "bviz_input",
  "bviz_invocation",
+ "bviz_links",
+ "bviz_sniff",
  "bviz_ui_assets",
  "bviz_ui_components",
  "bviz_ui_playback",
@@ -1215,6 +1217,7 @@ dependencies = [
  "clap",
  "gpui",
  "shlex 2.0.1",
+ "url",
 ]
 
 [[package]]

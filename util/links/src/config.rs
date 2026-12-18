@@ -11,6 +11,9 @@ use crate::{DEFAULT_MAX_BYTES, Fetchable, ListTooLarge, Origin, Refused};
 
 const DEFAULT_MAX: NonZeroU64 = NonZeroU64::new(DEFAULT_MAX_BYTES).unwrap();
 
+/// The status of a deployment that serves no config.
+const NOT_FOUND: u16 = 404;
+
 const TRUSTED: &str = "trusted";
 const EMBEDDERS: &str = "embedders";
 
@@ -92,6 +95,16 @@ impl Config {
         })
     }
 
+    /// The config a deployment serves with HTTP `status` and `body`: the
+    /// default where it serves none.
+    pub fn served(status: u16, body: &[u8]) -> Result<Self, ConfigError> {
+        match status {
+            NOT_FOUND => Ok(Self::default()),
+            200..300 => Self::parse(body),
+            status => Err(ConfigError::Status(status)),
+        }
+    }
+
     /// How far bviz trusts `origin`, if at all.
     pub fn trust(&self, origin: &Origin) -> Option<Trust> {
         self.trusted
@@ -133,6 +146,10 @@ fn origin(text: &str, key: &'static str) -> Result<Origin, ConfigError> {
 /// Why a config cannot be used.
 #[derive(Debug)]
 pub enum ConfigError {
+    /// The browser failed the fetch, for the reason it gives.
+    Unfetched(String),
+    /// Served with an HTTP status other than success or not found.
+    Status(u16),
     TooLarge,
     /// Not JSON, or not a config's shape, such as a key it does not know.
     Malformed(serde_json::Error),
@@ -156,6 +173,13 @@ pub enum NotAnOrigin {
 impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Unfetched(why) => write!(f, "the browser could not fetch the config ({why})"),
+            Self::Status(status) => {
+                write!(
+                    f,
+                    "the server answered the config with HTTP status {status}"
+                )
+            }
             Self::TooLarge => write!(f, "the config is {ListTooLarge}"),
             Self::Malformed(error) => write!(f, "the config is not valid: {error}"),
             Self::BadOrigin { key, text, why } => {
@@ -343,6 +367,28 @@ mod tests {
             assert!(
                 matches!(parse(body), Err(ConfigError::Malformed(_))),
                 "{body:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_deployment_serving_no_config_has_the_default() {
+        let served = Config::served(NOT_FOUND, b"<html>not found</html>").unwrap();
+        assert_eq!(served, Config::default());
+    }
+
+    #[test]
+    fn a_config_served_is_parsed_and_its_faults_are_errors() {
+        let body = br#"{"maxBytes": 5}"#;
+        assert_eq!(Config::served(200, body).unwrap().max_bytes(), 5);
+        assert!(matches!(
+            Config::served(200, b"{"),
+            Err(ConfigError::Malformed(_))
+        ));
+        for status in [301, 403, 500] {
+            assert!(
+                matches!(Config::served(status, body), Err(ConfigError::Status(s)) if s == status),
+                "{status}"
             );
         }
     }

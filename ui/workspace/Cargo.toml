@@ -16,11 +16,16 @@ gpui = { workspace = true }
 shlex = { workspace = true }
 bviz_input = { workspace = true }
 bviz_invocation = { workspace = true }
+bviz_links = { workspace = true }
+bviz_sniff = { workspace = true }
 bviz_ui_assets = { workspace = true }
 bviz_ui_components = { workspace = true }
 bviz_ui_playback = { workspace = true }
 bviz_ui_shell = { workspace = true }
 bviz_ui_theme = { workspace = true }
+
+[dev-dependencies]
+url = { workspace = true }
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 bviz_ui_web = { workspace = true }

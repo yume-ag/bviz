@@ -5,7 +5,7 @@ use crate::group::{File, Kind};
 use bviz_input::{Input, Named, Opened};
 use bviz_invocation::InvocationId;
 use bviz_ui_graph_args::{GraphFiles, GraphSource, Input as GraphInput, InputKind};
-use bviz_ui_workspace::{FileIdentity, Identified};
+use bviz_ui_workspace::{FileIdentity, Handed, Identified};
 use std::io;
 
 /// The files named together, by what they were found to hold.
@@ -22,33 +22,22 @@ pub(crate) struct Classified {
     pub(crate) unreadable: Vec<(usize, io::Error)>,
 }
 
-/// Reads the head of each of `files`, once, to tell what it holds. Blocks on
+/// Opens each of `files` as the kind named for it, whatever its head tells,
+/// or where none is, reads its head, once, to tell what it holds. Blocks on
 /// the file system, so it runs off the UI thread.
-pub(crate) fn classify(files: Vec<Identified<Named>>) -> Classified {
+pub(crate) fn classify(files: Vec<Handed>) -> Classified {
     let mut classified = Classified::with_capacity(files.len());
-    for (at, Identified { file, identity }) in files.into_iter().enumerate() {
+    for (at, (Identified { file, identity }, kind)) in files.into_iter().enumerate() {
         if let Some(opened) = classified.open(at, file) {
-            let kind = opened.head().and_then(bviz_sniff::kind_of);
+            let kind = kind.or_else(|| opened.head().and_then(bviz_sniff::kind_of));
             classified.sort(opened, identity, holds(kind));
         }
     }
     classified
 }
 
-/// Opens each of `chosen` as the kind chosen for it, whatever its head
-/// tells. Blocks on the file system, so it runs off the UI thread.
-pub(crate) fn classify_as(chosen: Vec<(Identified<Named>, bviz_sniff::Kind)>) -> Classified {
-    let mut classified = Classified::with_capacity(chosen.len());
-    for (at, (Identified { file, identity }, kind)) in chosen.into_iter().enumerate() {
-        if let Some(opened) = classified.open(at, file) {
-            classified.sort(opened, identity, holds(Some(kind)));
-        }
-    }
-    classified
-}
-
-/// Each kind a user can choose to open a file as, and what it is called.
-pub(crate) const KINDS: [(bviz_sniff::Kind, &str); 6] = {
+/// Each kind a user can choose to open a file as.
+pub(crate) const KINDS: [bviz_sniff::Kind; 6] = {
     use bviz_sniff::Kind as Sniffed;
     match Sniffed::Profile {
         Sniffed::Profile
@@ -59,12 +48,12 @@ pub(crate) const KINDS: [(bviz_sniff::Kind, &str); 6] = {
         | Sniffed::Aquery => {}
     }
     [
-        (Sniffed::Profile, "Profile"),
-        (Sniffed::Bep, "Build events"),
-        (Sniffed::ExecLog, "Execution log"),
-        (Sniffed::Query, "Query"),
-        (Sniffed::Cquery, "Cquery"),
-        (Sniffed::Aquery, "Aquery"),
+        Sniffed::Profile,
+        Sniffed::Bep,
+        Sniffed::ExecLog,
+        Sniffed::Query,
+        Sniffed::Cquery,
+        Sniffed::Aquery,
     ]
 };
 
@@ -159,8 +148,8 @@ mod tests {
     /// A real `--build_event_binary_file`.
     const SAMPLE_BEP: &[u8] = include_bytes!(env!("SAMPLE_BEP"));
 
-    fn named(path: PathBuf) -> Identified<Named> {
-        Identified::of_named(path.into())
+    fn named(path: PathBuf) -> Handed {
+        (Identified::of_named(path.into()), None)
     }
 
     fn sample_bep() -> PathBuf {
@@ -207,7 +196,7 @@ mod tests {
             name: "notes.txt".into(),
             bytes: NOTES.to_vec(),
         };
-        let classified = classify(vec![Identified::of_named(notes)]);
+        let classified = classify(vec![(Identified::of_named(notes), None)]);
         let [
             Identified {
                 file: Named::Memory { name, bytes },
@@ -220,12 +209,13 @@ mod tests {
         assert_eq!((name.as_str(), &bytes[..]), ("notes.txt", NOTES));
     }
 
-    /// A file chosen as a kind is opened as one, whatever its head tells.
+    /// A file named as a kind is opened as one, whatever its head tells.
     #[test]
-    fn a_file_chosen_as_a_kind_opens_as_that_kind() {
+    fn a_file_named_as_a_kind_opens_as_that_kind() {
         let unknown = scratch().join("chosen.txt");
         std::fs::write(&unknown, "not a build output").unwrap();
-        let classified = classify_as(vec![(named(unknown), bviz_sniff::Kind::Profile)]);
+        let (file, _) = named(unknown);
+        let classified = classify(vec![(file, Some(bviz_sniff::Kind::Profile))]);
         let [file] = &classified.files[..] else {
             panic!("one file of a kind");
         };

@@ -14,6 +14,9 @@ const DEFAULT_PORT: u16 = 8411;
 /// The page a path naming a directory serves.
 const INDEX: &str = "index.html";
 
+/// The path the page fetches the deployment's config at.
+const CONFIG: &str = "bviz-config.json";
+
 #[derive(Parser)]
 #[command(about = "Serve the bviz web build on this machine")]
 struct Args {
@@ -27,6 +30,10 @@ struct Args {
     /// them does.
     #[arg(long)]
     no_isolation: bool,
+    /// A deployment config to serve beside the page, as an absolute path;
+    /// by default none is served.
+    #[arg(long)]
+    config: Option<PathBuf>,
 }
 
 fn main() -> ExitCode {
@@ -36,6 +43,10 @@ fn main() -> ExitCode {
         eprintln!("error: no site at {}", named.display());
         return ExitCode::FAILURE;
     };
+    if let Some(config) = args.config.as_ref().filter(|config| !config.is_file()) {
+        eprintln!("error: no config at {}", config.display());
+        return ExitCode::FAILURE;
+    }
     let server = match Server::http(("127.0.0.1", args.port)) {
         Ok(server) => server,
         Err(error) => {
@@ -47,9 +58,13 @@ fn main() -> ExitCode {
         Some(address) => println!("Serving bviz at http://{address}/"),
         None => println!("Serving bviz"),
     }
-    let isolated = !args.no_isolation;
+    let served = Served {
+        site,
+        config: args.config,
+        isolated: !args.no_isolation,
+    };
     for request in server.incoming_requests() {
-        respond(&site, isolated, request);
+        respond(&served, request);
     }
     ExitCode::SUCCESS
 }
@@ -65,8 +80,16 @@ fn locate(site: &Path) -> Option<PathBuf> {
     found.is_dir().then_some(found)
 }
 
-fn respond(site: &Path, isolated: bool, request: Request) {
-    let sent = match served(site, &request) {
+/// What the server serves, and how.
+struct Served {
+    site: PathBuf,
+    config: Option<PathBuf>,
+    isolated: bool,
+}
+
+fn respond(served: &Served, request: Request) {
+    let isolated = served.isolated;
+    let sent = match file(served, &request) {
         Ok((file, path)) => {
             let response =
                 Response::from_file(file).with_header(header("Content-Type", content_type(&path)));
@@ -79,15 +102,19 @@ fn respond(site: &Path, isolated: bool, request: Request) {
     }
 }
 
-/// The file `request` asks for under `site`, with its path, or the status
+/// The file `request` asks for of `served`, with its path, or the status
 /// that refuses it.
-fn served(site: &Path, request: &Request) -> Result<(File, PathBuf), StatusCode> {
+fn file(served: &Served, request: &Request) -> Result<(File, PathBuf), StatusCode> {
     if !matches!(request.method(), Method::Get | Method::Head) {
         return Err(StatusCode(405));
     }
     let not_found = StatusCode(404);
-    let path = resolve(site, request.url()).ok_or(not_found)?;
-    let file = File::open(&path).map_err(|_| not_found)?;
+    let path = resolve(&served.site, request.url()).ok_or(not_found)?;
+    let read_from = match &served.config {
+        Some(config) if path == served.site.join(CONFIG) => config,
+        _ => &path,
+    };
+    let file = File::open(read_from).map_err(|_| not_found)?;
     if !file.metadata().is_ok_and(|meta| meta.is_file()) {
         return Err(not_found);
     }
@@ -134,6 +161,7 @@ fn content_type(path: &Path) -> &'static str {
         Some("html") => "text/html; charset=utf-8",
         Some("css") => "text/css; charset=utf-8",
         Some("svg") => "image/svg+xml",
+        Some("json") => "application/json",
         Some("txt") => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
     }
@@ -227,6 +255,7 @@ mod tests {
             ("index.html", "text/html; charset=utf-8"),
             ("style.css", "text/css; charset=utf-8"),
             ("icon.svg", "image/svg+xml"),
+            ("bviz-config.json", "application/json"),
             ("NOTICE.txt", "text/plain; charset=utf-8"),
             ("data.bin", "application/octet-stream"),
             ("README", "application/octet-stream"),

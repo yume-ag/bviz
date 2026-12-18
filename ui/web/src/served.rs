@@ -5,7 +5,7 @@
 //! each slice a thread asks for through the source's [`Slot`] into bviz's
 //! memory.
 
-use crate::fetched::{STALL_MILLIS, options};
+use crate::fetched::{Fetched, STALL_MILLIS, options};
 use crate::files::Unread;
 use crate::js_message;
 use bviz_input::{Named, ReadAt};
@@ -166,6 +166,7 @@ pub(crate) fn serve(files: Vec<File>) -> Vec<Result<Named, Unread>> {
 
 /// What cancels the fetch of a document, which then fails as
 /// [`FetchError::Cancelled`], as does every read of it after.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Cancel {
     server: u32,
     id: u32,
@@ -190,7 +191,7 @@ impl Cancel {
 pub fn fetch(
     request: fetch::Request,
     accepts: impl FnOnce(&Origin) -> bool,
-) -> Result<(Cancel, impl Future<Output = Result<Named, FetchError>>), FetchError> {
+) -> Result<(Cancel, impl Future<Output = Result<Fetched, FetchError>>), FetchError> {
     let (deciding, answered) = SERVER.with_borrow_mut(|server| {
         let handed = running(server, 1).and_then(|running| {
             let (id, slot) = hand_over(
@@ -227,6 +228,7 @@ pub fn fetch(
         id: deciding.id,
         _window_thread: PhantomData,
     };
+    let cancels = cancel.clone();
     let fetched = async move {
         // Resolved with nothing where the server fails.
         let told = answered.await.unwrap_or(JsValue::UNDEFINED);
@@ -243,7 +245,7 @@ pub fn fetch(
             status,
             length,
         };
-        request.check(&answered, accepts)?;
+        let url = request.check(&answered, accepts)?;
         let probed = Probed {
             whole: flag_at(&told, "whole"),
             validated: flag_at(&told, "validated"),
@@ -252,7 +254,7 @@ pub fn fetch(
         let seekable = matches!(reading, Reading::Seekable { .. });
         let served = deciding.proceed(seekable, length, request.max_bytes)?;
         let name = request.url.name();
-        Ok(match reading {
+        let document = match reading {
             Reading::Seekable { size } => Named::Seekable {
                 name,
                 source: Box::new(served),
@@ -263,6 +265,11 @@ pub fn fetch(
                 reader: Box::new(Streamed { served, at: 0 }),
                 size: length,
             },
+        };
+        Ok(Fetched {
+            document,
+            url,
+            cancel: cancels,
         })
     };
     Ok((cancel, fetched))

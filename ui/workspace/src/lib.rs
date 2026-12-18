@@ -6,6 +6,7 @@
 mod app_actions;
 mod arrangement;
 mod carry;
+mod deployment;
 mod documents;
 mod documents_menu;
 mod drag_icon;
@@ -24,18 +25,20 @@ mod path_prompt;
 mod regions;
 #[cfg(test)]
 mod testing;
+mod url_documents;
 mod workspace;
 
 pub use app_actions::AppAction;
 pub(crate) use app_actions::AppActions;
 pub(crate) use arrangement::{Arrangement, Maximize};
+pub use deployment::{deployment_config, set_deployment_config};
 pub use documents::{Closed, DocumentId, Documents, Joinable, ViewSpec};
 pub(crate) use documents::{OpenDocument, ViewId, ViewState, WindowsChanged};
 pub use file_identity::{FileIdentity, Identified};
 pub use gestures::chrome_gestures;
 pub(crate) use group::PanelGroup;
 pub use layout::{AtEdge, DividerId, Layout, Panes, Removal, Side, Split, SplitSide};
-pub use opener::{PathOpener, PendingOpen};
+pub use opener::{Handed, OpenWork, PathOpener, PendingOpen};
 pub use opening::Failure;
 pub(crate) use pane::Framing;
 pub use pane::{Pane, PaneEvent};
@@ -46,6 +49,7 @@ pub use panel::{
 };
 pub(crate) use regions::Regions;
 pub use regions::Role;
+pub use url_documents::UrlDocument;
 pub use workspace::{DIVIDER_GRIP, SplitRight, Workspace};
 
 use workspace::register_keys;

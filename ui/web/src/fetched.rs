@@ -2,12 +2,25 @@
 
 #[cfg(target_feature = "atomics")]
 pub use crate::served::{Cancel, fetch};
+use bviz_input::Named;
+use bviz_links::Fetchable;
 use bviz_links::fetch::{Credentials, STALL};
 #[cfg(not(target_feature = "atomics"))]
 pub use single::{Cancel, fetch};
 use web_sys::{
     ReferrerPolicy, RequestCache, RequestCredentials, RequestInit, RequestMode, RequestRedirect,
 };
+
+/// A document fetched, ready to be read.
+pub struct Fetched {
+    pub document: Named,
+    /// Where the document came from, after any redirect.
+    pub url: Fetchable,
+    /// What cancels the fetch as bviz's threads read the document, failing
+    /// every read of it after.
+    #[cfg(target_feature = "atomics")]
+    pub cancel: Cancel,
+}
 
 /// The options of every request for a document: a cross-origin read the
 /// server must allow, telling it nothing of the page, and answered by the
@@ -35,7 +48,7 @@ pub(crate) const STALL_MILLIS: i32 = STALL.as_millis() as i32;
 /// A fetch read whole into memory on the window thread.
 #[cfg(not(target_feature = "atomics"))]
 mod single {
-    use super::{STALL_MILLIS, options};
+    use super::{Fetched, STALL_MILLIS, options};
     use bviz_input::Named;
     use bviz_input::RESERVED_AHEAD_BYTES;
     use bviz_links::Origin;
@@ -117,7 +130,7 @@ mod single {
         request: Request,
         accepts: impl FnOnce(&Origin) -> bool,
         mut progress: impl FnMut(u64, Option<u64>) -> ControlFlow<()> + 'static,
-    ) -> Result<(Cancel, impl Future<Output = Result<Named, FetchError>>), FetchError> {
+    ) -> Result<(Cancel, impl Future<Output = Result<Fetched, FetchError>>), FetchError> {
         let window = web_sys::window().ok_or_else(|| FetchError::Failed("no window".into()))?;
         let controller =
             AbortController::new().map_err(|error| FetchError::Failed(crate::js_message(error)))?;
@@ -151,7 +164,7 @@ mod single {
                 status: response.status(),
                 length,
             };
-            request.check(&answered, accepts)?;
+            let url = request.check(&answered, accepts)?;
             let controller = in_flight.controller.clone();
             let name = request.url.name();
             let reading = read_body(
@@ -162,7 +175,10 @@ mod single {
                 move |read| progress(read, length),
             );
             let bytes = on_microtasks(reading, controller).await?;
-            Ok(Named::Memory { name, bytes })
+            Ok(Fetched {
+                document: Named::Memory { name, bytes },
+                url,
+            })
         };
         Ok((cancel, fetched))
     }
